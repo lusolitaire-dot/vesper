@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/upload assets for'
+        required: true
+        type: string
+      net_url:
+        description: 'Direct URL to SCReLU net .bin file to embed'
+        required: false
+        default: 'https://github.com/lusolitaire-dot/vesper/releases/download/v1.0.0/vesper-v2-1024x10hm.bin'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: vesper-windows-x86_64-avx2.exe
+            bin: target/release/vesper.exe
+            rustflags: -C target-feature=+avx2,+fma,+bmi2,+popcnt
+          - os: windows-latest
+            asset: vesper-windows-x86_64-popcnt.exe
+            bin: target/release/vesper.exe
+            rustflags: -C target-feature=+popcnt,+sse4.2
+          - os: ubuntu-latest
+            asset: vesper-linux-x86_64-avx2
+            bin: target/release/vesper
+            rustflags: -C target-feature=+avx2,+fma,+bmi2,+popcnt
+          - os: macos-latest
+            asset: vesper-macos-arm64
+            bin: target/release/vesper
+            rustflags: -C target-cpu=apple-m1
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download SCReLU net
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_NET_URL: ${{ inputs.net_url }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_NET_URL" ]; then
+            curl -fL "$INPUT_NET_URL" -o net.bin
+          else
+            if ! gh release download "$REF_NAME" -p "*.bin" -O net.bin; then
+              curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.0.0/vesper-v2-1024x10hm.bin" -o net.bin
+            fi
+          fi
+          ls -lh net.bin
+
+      - name: Build self-contained binary
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          VESPER_NET: ${{ github.workspace }}/net.bin
+        run: cargo build --release --features embed-screlu
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          "./${{ matrix.bin }}" bench 8
+
+      - name: Upload release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          ASSET: ${{ matrix.asset }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          cp "$BIN" "$ASSET"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Vesper $TAG" --generate-notes || true
+          fi
+          gh release upload "$TAG" "$ASSET" --clobber

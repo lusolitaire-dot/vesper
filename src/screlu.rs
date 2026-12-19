@@ -70,6 +70,25 @@ const BUCKET_TABLE: [usize; 64] = make_bucket_table();
 
 // ---------------------------------------------------------------- SIMD kernels
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn hsum128_epi32(v: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    let shuf = _mm_shuffle_epi32::<0b01_00_11_10>(v);
+    let sum64 = _mm_add_epi32(v, shuf);
+    let shuf2 = _mm_shuffle_epi32::<0b00_00_00_01>(sum64);
+    _mm_cvtsi128_si32(_mm_add_epi32(sum64, shuf2))
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn hsum256_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256::<1>(v);
+    hsum128_epi32(_mm_add_epi32(lo, hi))
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
@@ -103,7 +122,73 @@ fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: u
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
+    use std::arch::x86_64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 64 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_sub = sub.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = _mm256_loadu_si256(s.add(i) as *const __m256i);
+            let v1 = _mm256_loadu_si256(s.add(i + 16) as *const __m256i);
+            let v2 = _mm256_loadu_si256(s.add(i + 32) as *const __m256i);
+            let v3 = _mm256_loadu_si256(s.add(i + 48) as *const __m256i);
+            let x0 = _mm256_loadu_si256(p_sub.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(p_sub.add(i + 16) as *const __m256i);
+            let x2 = _mm256_loadu_si256(p_sub.add(i + 32) as *const __m256i);
+            let x3 = _mm256_loadu_si256(p_sub.add(i + 48) as *const __m256i);
+            let y0 = _mm256_loadu_si256(p_add.add(i) as *const __m256i);
+            let y1 = _mm256_loadu_si256(p_add.add(i + 16) as *const __m256i);
+            let y2 = _mm256_loadu_si256(p_add.add(i + 32) as *const __m256i);
+            let y3 = _mm256_loadu_si256(p_add.add(i + 48) as *const __m256i);
+            _mm256_storeu_si256(d.add(i) as *mut __m256i, _mm256_add_epi16(_mm256_sub_epi16(v0, x0), y0));
+            _mm256_storeu_si256(d.add(i + 16) as *mut __m256i, _mm256_add_epi16(_mm256_sub_epi16(v1, x1), y1));
+            _mm256_storeu_si256(d.add(i + 32) as *mut __m256i, _mm256_add_epi16(_mm256_sub_epi16(v2, x2), y2));
+            _mm256_storeu_si256(d.add(i + 48) as *mut __m256i, _mm256_add_epi16(_mm256_sub_epi16(v3, x3), y3));
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
+    use std::arch::x86_64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 32 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_sub = sub.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = _mm_loadu_si128(s.add(i) as *const __m128i);
+            let v1 = _mm_loadu_si128(s.add(i + 8) as *const __m128i);
+            let v2 = _mm_loadu_si128(s.add(i + 16) as *const __m128i);
+            let v3 = _mm_loadu_si128(s.add(i + 24) as *const __m128i);
+            let x0 = _mm_loadu_si128(p_sub.add(i) as *const __m128i);
+            let x1 = _mm_loadu_si128(p_sub.add(i + 8) as *const __m128i);
+            let x2 = _mm_loadu_si128(p_sub.add(i + 16) as *const __m128i);
+            let x3 = _mm_loadu_si128(p_sub.add(i + 24) as *const __m128i);
+            let y0 = _mm_loadu_si128(p_add.add(i) as *const __m128i);
+            let y1 = _mm_loadu_si128(p_add.add(i + 8) as *const __m128i);
+            let y2 = _mm_loadu_si128(p_add.add(i + 16) as *const __m128i);
+            let y3 = _mm_loadu_si128(p_add.add(i + 24) as *const __m128i);
+            _mm_storeu_si128(d.add(i) as *mut __m128i, _mm_add_epi16(_mm_sub_epi16(v0, x0), y0));
+            _mm_storeu_si128(d.add(i + 8) as *mut __m128i, _mm_add_epi16(_mm_sub_epi16(v1, x1), y1));
+            _mm_storeu_si128(d.add(i + 16) as *mut __m128i, _mm_add_epi16(_mm_sub_epi16(v2, x2), y2));
+            _mm_storeu_si128(d.add(i + 24) as *mut __m128i, _mm_add_epi16(_mm_sub_epi16(v3, x3), y3));
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
     for i in 0..hl {
@@ -148,7 +233,129 @@ fn sc_copy_sub2_add(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn sc_copy_sub2_add(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 64 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_s1 = sub1.as_ptr();
+    let p_s2 = sub2.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = _mm256_loadu_si256(s.add(i) as *const __m256i);
+            let v1 = _mm256_loadu_si256(s.add(i + 16) as *const __m256i);
+            let v2 = _mm256_loadu_si256(s.add(i + 32) as *const __m256i);
+            let v3 = _mm256_loadu_si256(s.add(i + 48) as *const __m256i);
+            let r0 = _mm256_sub_epi16(
+                _mm256_sub_epi16(v0, _mm256_loadu_si256(p_s1.add(i) as *const __m256i)),
+                _mm256_loadu_si256(p_s2.add(i) as *const __m256i),
+            );
+            let r1 = _mm256_sub_epi16(
+                _mm256_sub_epi16(v1, _mm256_loadu_si256(p_s1.add(i + 16) as *const __m256i)),
+                _mm256_loadu_si256(p_s2.add(i + 16) as *const __m256i),
+            );
+            let r2 = _mm256_sub_epi16(
+                _mm256_sub_epi16(v2, _mm256_loadu_si256(p_s1.add(i + 32) as *const __m256i)),
+                _mm256_loadu_si256(p_s2.add(i + 32) as *const __m256i),
+            );
+            let r3 = _mm256_sub_epi16(
+                _mm256_sub_epi16(v3, _mm256_loadu_si256(p_s1.add(i + 48) as *const __m256i)),
+                _mm256_loadu_si256(p_s2.add(i + 48) as *const __m256i),
+            );
+            _mm256_storeu_si256(
+                d.add(i) as *mut __m256i,
+                _mm256_add_epi16(r0, _mm256_loadu_si256(p_add.add(i) as *const __m256i)),
+            );
+            _mm256_storeu_si256(
+                d.add(i + 16) as *mut __m256i,
+                _mm256_add_epi16(r1, _mm256_loadu_si256(p_add.add(i + 16) as *const __m256i)),
+            );
+            _mm256_storeu_si256(
+                d.add(i + 32) as *mut __m256i,
+                _mm256_add_epi16(r2, _mm256_loadu_si256(p_add.add(i + 32) as *const __m256i)),
+            );
+            _mm256_storeu_si256(
+                d.add(i + 48) as *mut __m256i,
+                _mm256_add_epi16(r3, _mm256_loadu_si256(p_add.add(i + 48) as *const __m256i)),
+            );
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn sc_copy_sub2_add(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 32 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_s1 = sub1.as_ptr();
+    let p_s2 = sub2.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = _mm_loadu_si128(s.add(i) as *const __m128i);
+            let v1 = _mm_loadu_si128(s.add(i + 8) as *const __m128i);
+            let v2 = _mm_loadu_si128(s.add(i + 16) as *const __m128i);
+            let v3 = _mm_loadu_si128(s.add(i + 24) as *const __m128i);
+            let r0 = _mm_sub_epi16(
+                _mm_sub_epi16(v0, _mm_loadu_si128(p_s1.add(i) as *const __m128i)),
+                _mm_loadu_si128(p_s2.add(i) as *const __m128i),
+            );
+            let r1 = _mm_sub_epi16(
+                _mm_sub_epi16(v1, _mm_loadu_si128(p_s1.add(i + 8) as *const __m128i)),
+                _mm_loadu_si128(p_s2.add(i + 8) as *const __m128i),
+            );
+            let r2 = _mm_sub_epi16(
+                _mm_sub_epi16(v2, _mm_loadu_si128(p_s1.add(i + 16) as *const __m128i)),
+                _mm_loadu_si128(p_s2.add(i + 16) as *const __m128i),
+            );
+            let r3 = _mm_sub_epi16(
+                _mm_sub_epi16(v3, _mm_loadu_si128(p_s1.add(i + 24) as *const __m128i)),
+                _mm_loadu_si128(p_s2.add(i + 24) as *const __m128i),
+            );
+            _mm_storeu_si128(
+                d.add(i) as *mut __m128i,
+                _mm_add_epi16(r0, _mm_loadu_si128(p_add.add(i) as *const __m128i)),
+            );
+            _mm_storeu_si128(
+                d.add(i + 8) as *mut __m128i,
+                _mm_add_epi16(r1, _mm_loadu_si128(p_add.add(i + 8) as *const __m128i)),
+            );
+            _mm_storeu_si128(
+                d.add(i + 16) as *mut __m128i,
+                _mm_add_epi16(r2, _mm_loadu_si128(p_add.add(i + 16) as *const __m128i)),
+            );
+            _mm_storeu_si128(
+                d.add(i + 24) as *mut __m128i,
+                _mm_add_epi16(r3, _mm_loadu_si128(p_add.add(i + 24) as *const __m128i)),
+            );
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn sc_copy_sub2_add(
     dst: &mut [i16],
@@ -211,7 +418,97 @@ fn sc_apply_multi(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+fn sc_apply_multi(
+    dst: &mut [i16],
+    src: &[i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(hl % 64 == 0);
+    let base = l0w.as_ptr();
+    let s = src.as_ptr();
+    let d = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = _mm256_loadu_si256(s.add(i) as *const __m256i);
+            let mut a1 = _mm256_loadu_si256(s.add(i + 16) as *const __m256i);
+            let mut a2 = _mm256_loadu_si256(s.add(i + 32) as *const __m256i);
+            let mut a3 = _mm256_loadu_si256(s.add(i + 48) as *const __m256i);
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(r.add(i) as *const __m256i));
+                a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(r.add(i + 16) as *const __m256i));
+                a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(r.add(i + 32) as *const __m256i));
+                a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(r.add(i + 48) as *const __m256i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(r.add(i) as *const __m256i));
+                a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(r.add(i + 16) as *const __m256i));
+                a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(r.add(i + 32) as *const __m256i));
+                a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(r.add(i + 48) as *const __m256i));
+            }
+            _mm256_storeu_si256(d.add(i) as *mut __m256i, a0);
+            _mm256_storeu_si256(d.add(i + 16) as *mut __m256i, a1);
+            _mm256_storeu_si256(d.add(i + 32) as *mut __m256i, a2);
+            _mm256_storeu_si256(d.add(i + 48) as *mut __m256i, a3);
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn sc_apply_multi(
+    dst: &mut [i16],
+    src: &[i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(hl % 32 == 0);
+    let base = l0w.as_ptr();
+    let s = src.as_ptr();
+    let d = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = _mm_loadu_si128(s.add(i) as *const __m128i);
+            let mut a1 = _mm_loadu_si128(s.add(i + 8) as *const __m128i);
+            let mut a2 = _mm_loadu_si128(s.add(i + 16) as *const __m128i);
+            let mut a3 = _mm_loadu_si128(s.add(i + 24) as *const __m128i);
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = _mm_sub_epi16(a0, _mm_loadu_si128(r.add(i) as *const __m128i));
+                a1 = _mm_sub_epi16(a1, _mm_loadu_si128(r.add(i + 8) as *const __m128i));
+                a2 = _mm_sub_epi16(a2, _mm_loadu_si128(r.add(i + 16) as *const __m128i));
+                a3 = _mm_sub_epi16(a3, _mm_loadu_si128(r.add(i + 24) as *const __m128i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = _mm_add_epi16(a0, _mm_loadu_si128(r.add(i) as *const __m128i));
+                a1 = _mm_add_epi16(a1, _mm_loadu_si128(r.add(i + 8) as *const __m128i));
+                a2 = _mm_add_epi16(a2, _mm_loadu_si128(r.add(i + 16) as *const __m128i));
+                a3 = _mm_add_epi16(a3, _mm_loadu_si128(r.add(i + 24) as *const __m128i));
+            }
+            _mm_storeu_si128(d.add(i) as *mut __m128i, a0);
+            _mm_storeu_si128(d.add(i + 8) as *mut __m128i, a1);
+            _mm_storeu_si128(d.add(i + 16) as *mut __m128i, a2);
+            _mm_storeu_si128(d.add(i + 24) as *mut __m128i, a3);
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 fn sc_apply_multi(
     dst: &mut [i16],
@@ -285,7 +582,105 @@ fn sc_update_inplace_and_copy(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+fn sc_update_inplace_and_copy(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(hl % 64 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = _mm256_loadu_si256(d1.add(i) as *const __m256i);
+            let mut a1 = _mm256_loadu_si256(d1.add(i + 16) as *const __m256i);
+            let mut a2 = _mm256_loadu_si256(d1.add(i + 32) as *const __m256i);
+            let mut a3 = _mm256_loadu_si256(d1.add(i + 48) as *const __m256i);
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(r.add(i) as *const __m256i));
+                a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(r.add(i + 16) as *const __m256i));
+                a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(r.add(i + 32) as *const __m256i));
+                a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(r.add(i + 48) as *const __m256i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(r.add(i) as *const __m256i));
+                a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(r.add(i + 16) as *const __m256i));
+                a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(r.add(i + 32) as *const __m256i));
+                a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(r.add(i + 48) as *const __m256i));
+            }
+            _mm256_storeu_si256(d1.add(i) as *mut __m256i, a0);
+            _mm256_storeu_si256(d1.add(i + 16) as *mut __m256i, a1);
+            _mm256_storeu_si256(d1.add(i + 32) as *mut __m256i, a2);
+            _mm256_storeu_si256(d1.add(i + 48) as *mut __m256i, a3);
+            _mm256_storeu_si256(d2.add(i) as *mut __m256i, a0);
+            _mm256_storeu_si256(d2.add(i + 16) as *mut __m256i, a1);
+            _mm256_storeu_si256(d2.add(i + 32) as *mut __m256i, a2);
+            _mm256_storeu_si256(d2.add(i + 48) as *mut __m256i, a3);
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn sc_update_inplace_and_copy(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(hl % 32 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = _mm_loadu_si128(d1.add(i) as *const __m128i);
+            let mut a1 = _mm_loadu_si128(d1.add(i + 8) as *const __m128i);
+            let mut a2 = _mm_loadu_si128(d1.add(i + 16) as *const __m128i);
+            let mut a3 = _mm_loadu_si128(d1.add(i + 24) as *const __m128i);
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = _mm_sub_epi16(a0, _mm_loadu_si128(r.add(i) as *const __m128i));
+                a1 = _mm_sub_epi16(a1, _mm_loadu_si128(r.add(i + 8) as *const __m128i));
+                a2 = _mm_sub_epi16(a2, _mm_loadu_si128(r.add(i + 16) as *const __m128i));
+                a3 = _mm_sub_epi16(a3, _mm_loadu_si128(r.add(i + 24) as *const __m128i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = _mm_add_epi16(a0, _mm_loadu_si128(r.add(i) as *const __m128i));
+                a1 = _mm_add_epi16(a1, _mm_loadu_si128(r.add(i + 8) as *const __m128i));
+                a2 = _mm_add_epi16(a2, _mm_loadu_si128(r.add(i + 16) as *const __m128i));
+                a3 = _mm_add_epi16(a3, _mm_loadu_si128(r.add(i + 24) as *const __m128i));
+            }
+            _mm_storeu_si128(d1.add(i) as *mut __m128i, a0);
+            _mm_storeu_si128(d1.add(i + 8) as *mut __m128i, a1);
+            _mm_storeu_si128(d1.add(i + 16) as *mut __m128i, a2);
+            _mm_storeu_si128(d1.add(i + 24) as *mut __m128i, a3);
+            _mm_storeu_si128(d2.add(i) as *mut __m128i, a0);
+            _mm_storeu_si128(d2.add(i + 8) as *mut __m128i, a1);
+            _mm_storeu_si128(d2.add(i + 16) as *mut __m128i, a2);
+            _mm_storeu_si128(d2.add(i + 24) as *mut __m128i, a3);
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 fn sc_update_inplace_and_copy(
     acc: &mut [i16; MAX_HL],
@@ -346,7 +741,75 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 32 == 0);
+    let ap = acc.as_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let v255 = _mm256_set1_epi16(QA as i16);
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        while i < hl {
+            let v0 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(ap.add(i) as *const __m256i), zero),
+                v255,
+            );
+            let vw0 = _mm256_mullo_epi16(v0, _mm256_loadu_si256(wp.add(i) as *const __m256i));
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vw0, v0));
+
+            let v1 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(ap.add(i + 16) as *const __m256i), zero),
+                v255,
+            );
+            let vw1 = _mm256_mullo_epi16(v1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vw1, v1));
+
+            i += 32;
+        }
+        hsum256_epi32(_mm256_add_epi32(s0, s1))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 16 == 0);
+    let ap = acc.as_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let v255 = _mm_set1_epi16(QA as i16);
+        let mut s0 = _mm_setzero_si128();
+        let mut s1 = _mm_setzero_si128();
+        let mut i = 0usize;
+        while i < hl {
+            let v0 = _mm_min_epi16(
+                _mm_max_epi16(_mm_loadu_si128(ap.add(i) as *const __m128i), zero),
+                v255,
+            );
+            let vw0 = _mm_mullo_epi16(v0, _mm_loadu_si128(wp.add(i) as *const __m128i));
+            s0 = _mm_add_epi32(s0, _mm_madd_epi16(vw0, v0));
+
+            let v1 = _mm_min_epi16(
+                _mm_max_epi16(_mm_loadu_si128(ap.add(i + 8) as *const __m128i), zero),
+                v255,
+            );
+            let vw1 = _mm_mullo_epi16(v1, _mm_loadu_si128(wp.add(i + 8) as *const __m128i));
+            s1 = _mm_add_epi32(s1, _mm_madd_epi16(vw1, v1));
+
+            i += 16;
+        }
+        hsum128_epi32(_mm_add_epi32(s0, s1))
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     sc_dot_screlu(acc, w, hl)
@@ -390,7 +853,46 @@ fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 16 == 0);
+    let ap = acc.as_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let v255 = _mm256_set1_epi16(QA as i16);
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        while i < hl {
+            let v = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(ap.add(i) as *const __m256i), zero),
+                v255,
+            );
+            let wv = _mm256_loadu_si256(wp.add(i) as *const __m256i);
+
+            let v_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(v));
+            let w_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(wv));
+            let sq_lo = _mm256_mullo_epi32(v_lo, v_lo);
+            s0 = _mm256_add_epi32(s0, _mm256_mullo_epi32(sq_lo, w_lo));
+
+            let v_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(v));
+            let w_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(wv));
+            let sq_hi = _mm256_mullo_epi32(v_hi, v_hi);
+            s1 = _mm256_add_epi32(s1, _mm256_mullo_epi32(sq_hi, w_hi));
+
+            i += 16;
+        }
+        hsum256_epi32(_mm256_add_epi32(s0, s1))
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "avx2")
+)))]
 #[inline]
 fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     let mut sum = 0i32;
