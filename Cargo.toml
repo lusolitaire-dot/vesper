@@ -1,0 +1,43 @@
+[package]
+name = "tempest"
+version = "1.0.0"
+edition = "2021"
+description = "Vesper — a fast, aggressive Rust chess engine with original SCReLU NNUE"
+license = "GPL-3.0-only"
+
+[lib]
+name = "tempest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vesper"
+path = "src/main.rs"
+
+[dependencies]
+# Version A's evaluation core. Vendored so builds stay offline and the exact
+# parser/inference used for the SF18 net is pinned with the source tree.
+nnue-rs = { path = "vendor/nnue-rs", optional = true }
+
+[features]
+# Embed Tempest/Vesper's original SCReLU NNUE (override path with VESPER_NET).
+embed-screlu = []
+# Package a self-contained engine with the SF15 base net compiled in, so NNUE
+# strength needs no `EvalFile` setup. Off by default: the normal build stays
+# small and still loads nets at runtime.
+embed-net = []
+# Version B: Patricia's 768x2 -> 1024 -> 1 perspective core (three phase nets).
+# `eval-patricia` enables the native loader; `embed-patricia` compiles the three
+# small nets into the binary for a self-contained bootstrap build.
+eval-patricia = []
+embed-patricia = ["eval-patricia"]
+# Version A: Stockfish 18's SFNNv10 net through the vendored `nnue-rs` backend.
+eval-sf18 = ["dep:nnue-rs"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+
+[profile.release.package."*"]
+opt-level = 3

@@ -1,0 +1,1000 @@
+//! Original Tempest SCReLU NNUE backend:
+//!   `(768 * 10 horizontally-mirrored king buckets -> HL) x 2 -> SCReLU -> 8 output buckets`
+//! Supports `HL = 768` (v1, ~11.3 MiB), `HL = 1024` (v2, ~15.0 MiB), and
+//! `HL = 1536` (v3, ~22.6 MiB), auto-detected from the Bullet `quantised.bin` file size:
+//!   - `l0w`: `[7680][HL]` i16 (QA = 255, factoriser pre-merged)
+//!   - `l0b`: `[HL]` i16 (QA = 255)
+//!   - `l1w`: `[8][2 * HL]` i16 (QB = 64, transposed per output bucket)
+//!   - `l1b`: `[8]` i16 (QA * QB = 255 * 64)
+//!   - optional 64-byte alignment padding at EOF.
+
+use crate::bitboard::{file_of, pop_lsb};
+use crate::nnue::Accumulator;
+use crate::position::Position;
+use crate::types::*;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+pub const MAX_HL: usize = 1536;
+pub const INPUT_BUCKETS: usize = 10;
+pub const INPUT_SIZE: usize = 768 * INPUT_BUCKETS; // 7680
+pub const OUTPUT_BUCKETS: usize = 8;
+pub const QA: i32 = 255;
+pub const QB: i32 = 64;
+pub const EVAL_SCALE: i32 = 164;
+pub static SCRELU_SCALE: AtomicI32 = AtomicI32::new(EVAL_SCALE);
+
+pub fn set_eval_scale(scale: i32) {
+    SCRELU_SCALE.store(scale.clamp(100, 600), Ordering::Relaxed);
+}
+
+const fn net_bytes(hl: usize) -> (usize, usize) {
+    let unpadded = (INPUT_SIZE * hl + hl + OUTPUT_BUCKETS * 2 * hl + OUTPUT_BUCKETS) * 2;
+    let padded = (unpadded + 63) & !63;
+    (unpadded, padded)
+}
+
+pub const NET_768_UNPADDED: usize = net_bytes(768).0;
+pub const NET_768_PADDED: usize = net_bytes(768).1;
+pub const NET_1024_UNPADDED: usize = net_bytes(1024).0;
+pub const NET_1024_PADDED: usize = net_bytes(1024).1;
+pub const NET_1536_UNPADDED: usize = net_bytes(1536).0;
+pub const NET_1536_PADDED: usize = net_bytes(1536).1;
+
+const TAG_SCRELU: u8 = 2;
+
+#[rustfmt::skip]
+const BUCKET_LAYOUT: [usize; 32] = [
+    0, 1, 2, 3,
+    4, 4, 5, 5,
+    6, 6, 6, 6,
+    7, 7, 7, 7,
+    8, 8, 8, 8,
+    8, 8, 8, 8,
+    9, 9, 9, 9,
+    9, 9, 9, 9,
+];
+
+const fn make_bucket_table() -> [usize; 64] {
+    let file_map = [0usize, 1, 2, 3, 3, 2, 1, 0];
+    let mut t = [0usize; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        t[sq] = BUCKET_LAYOUT[(sq / 8) * 4 + file_map[sq % 8]];
+        sq += 1;
+    }
+    t
+}
+
+const BUCKET_TABLE: [usize; 64] = make_bucket_table();
+
+// ---------------------------------------------------------------- SIMD kernels
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
+    use std::arch::aarch64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 32 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_sub = sub.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = vld1q_s16(s.add(i));
+            let v1 = vld1q_s16(s.add(i + 8));
+            let v2 = vld1q_s16(s.add(i + 16));
+            let v3 = vld1q_s16(s.add(i + 24));
+            let x0 = vld1q_s16(p_sub.add(i));
+            let x1 = vld1q_s16(p_sub.add(i + 8));
+            let x2 = vld1q_s16(p_sub.add(i + 16));
+            let x3 = vld1q_s16(p_sub.add(i + 24));
+            let y0 = vld1q_s16(p_add.add(i));
+            let y1 = vld1q_s16(p_add.add(i + 8));
+            let y2 = vld1q_s16(p_add.add(i + 16));
+            let y3 = vld1q_s16(p_add.add(i + 24));
+            vst1q_s16(d.add(i), vaddq_s16(vsubq_s16(v0, x0), y0));
+            vst1q_s16(d.add(i + 8), vaddq_s16(vsubq_s16(v1, x1), y1));
+            vst1q_s16(d.add(i + 16), vaddq_s16(vsubq_s16(v2, x2), y2));
+            vst1q_s16(d.add(i + 24), vaddq_s16(vsubq_s16(v3, x3), y3));
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
+    for i in 0..hl {
+        dst[i] = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn sc_copy_sub2_add(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+    hl: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 32 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_s1 = sub1.as_ptr();
+    let p_s2 = sub2.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = vld1q_s16(s.add(i));
+            let v1 = vld1q_s16(s.add(i + 8));
+            let v2 = vld1q_s16(s.add(i + 16));
+            let v3 = vld1q_s16(s.add(i + 24));
+            let r0 = vsubq_s16(vsubq_s16(v0, vld1q_s16(p_s1.add(i))), vld1q_s16(p_s2.add(i)));
+            let r1 = vsubq_s16(vsubq_s16(v1, vld1q_s16(p_s1.add(i + 8))), vld1q_s16(p_s2.add(i + 8)));
+            let r2 = vsubq_s16(vsubq_s16(v2, vld1q_s16(p_s1.add(i + 16))), vld1q_s16(p_s2.add(i + 16)));
+            let r3 = vsubq_s16(vsubq_s16(v3, vld1q_s16(p_s1.add(i + 24))), vld1q_s16(p_s2.add(i + 24)));
+            vst1q_s16(d.add(i), vaddq_s16(r0, vld1q_s16(p_add.add(i))));
+            vst1q_s16(d.add(i + 8), vaddq_s16(r1, vld1q_s16(p_add.add(i + 8))));
+            vst1q_s16(d.add(i + 16), vaddq_s16(r2, vld1q_s16(p_add.add(i + 16))));
+            vst1q_s16(d.add(i + 24), vaddq_s16(r3, vld1q_s16(p_add.add(i + 24))));
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn sc_copy_sub2_add(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+    hl: usize,
+) {
+    for i in 0..hl {
+        dst[i] = src[i]
+            .wrapping_sub(sub1[i])
+            .wrapping_sub(sub2[i])
+            .wrapping_add(add[i]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn sc_apply_multi(
+    dst: &mut [i16],
+    src: &[i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(hl % 32 == 0);
+    let base = l0w.as_ptr();
+    let s = src.as_ptr();
+    let d = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = vld1q_s16(s.add(i));
+            let mut a1 = vld1q_s16(s.add(i + 8));
+            let mut a2 = vld1q_s16(s.add(i + 16));
+            let mut a3 = vld1q_s16(s.add(i + 24));
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = vsubq_s16(a0, vld1q_s16(r.add(i)));
+                a1 = vsubq_s16(a1, vld1q_s16(r.add(i + 8)));
+                a2 = vsubq_s16(a2, vld1q_s16(r.add(i + 16)));
+                a3 = vsubq_s16(a3, vld1q_s16(r.add(i + 24)));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = vaddq_s16(a0, vld1q_s16(r.add(i)));
+                a1 = vaddq_s16(a1, vld1q_s16(r.add(i + 8)));
+                a2 = vaddq_s16(a2, vld1q_s16(r.add(i + 16)));
+                a3 = vaddq_s16(a3, vld1q_s16(r.add(i + 24)));
+            }
+            vst1q_s16(d.add(i), a0);
+            vst1q_s16(d.add(i + 8), a1);
+            vst1q_s16(d.add(i + 16), a2);
+            vst1q_s16(d.add(i + 24), a3);
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn sc_apply_multi(
+    dst: &mut [i16],
+    src: &[i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    dst[..hl].copy_from_slice(&src[..hl]);
+    for &idx in subs {
+        let row = &l0w[idx * hl..(idx + 1) * hl];
+        for i in 0..hl {
+            dst[i] = dst[i].wrapping_sub(row[i]);
+        }
+    }
+    for &idx in adds {
+        let row = &l0w[idx * hl..(idx + 1) * hl];
+        for i in 0..hl {
+            dst[i] = dst[i].wrapping_add(row[i]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn sc_update_inplace_and_copy(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(hl % 32 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = vld1q_s16(d1.add(i));
+            let mut a1 = vld1q_s16(d1.add(i + 8));
+            let mut a2 = vld1q_s16(d1.add(i + 16));
+            let mut a3 = vld1q_s16(d1.add(i + 24));
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = vsubq_s16(a0, vld1q_s16(r.add(i)));
+                a1 = vsubq_s16(a1, vld1q_s16(r.add(i + 8)));
+                a2 = vsubq_s16(a2, vld1q_s16(r.add(i + 16)));
+                a3 = vsubq_s16(a3, vld1q_s16(r.add(i + 24)));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = vaddq_s16(a0, vld1q_s16(r.add(i)));
+                a1 = vaddq_s16(a1, vld1q_s16(r.add(i + 8)));
+                a2 = vaddq_s16(a2, vld1q_s16(r.add(i + 16)));
+                a3 = vaddq_s16(a3, vld1q_s16(r.add(i + 24)));
+            }
+            vst1q_s16(d1.add(i), a0);
+            vst1q_s16(d1.add(i + 8), a1);
+            vst1q_s16(d1.add(i + 16), a2);
+            vst1q_s16(d1.add(i + 24), a3);
+            vst1q_s16(d2.add(i), a0);
+            vst1q_s16(d2.add(i + 8), a1);
+            vst1q_s16(d2.add(i + 16), a2);
+            vst1q_s16(d2.add(i + 24), a3);
+        }
+        i += 32;
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn sc_update_inplace_and_copy(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    for &idx in subs {
+        let row = &l0w[idx * hl..(idx + 1) * hl];
+        for i in 0..hl {
+            acc[i] = acc[i].wrapping_sub(row[i]);
+        }
+    }
+    for &idx in adds {
+        let row = &l0w[idx * hl..(idx + 1) * hl];
+        for i in 0..hl {
+            acc[i] = acc[i].wrapping_add(row[i]);
+        }
+    }
+    out[..hl].copy_from_slice(&acc[..hl]);
+}
+
+/// Fast AArch64 NEON SCReLU dot product when `max(|w|) <= 128`:
+/// `v in [0, 255]` and `|w| <= 128` => `|v * w| <= 32640 <= i16::MAX`,
+/// so `vmulq_s16(v, w)` never overflows and `vmlal_s16` accumulates `v*w*v`
+/// in 4 NEON instructions per 8 neurons (2x fewer ops than the i32 path).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    use std::arch::aarch64::*;
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 16 == 0);
+    let ap = acc.as_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = vdupq_n_s16(0);
+        let v255 = vdupq_n_s16(QA as i16);
+        let mut s0 = vdupq_n_s32(0);
+        let mut s1 = vdupq_n_s32(0);
+        let mut s2 = vdupq_n_s32(0);
+        let mut s3 = vdupq_n_s32(0);
+        let mut i = 0usize;
+        while i < hl {
+            let v0 = vminq_s16(vmaxq_s16(vld1q_s16(ap.add(i)), zero), v255);
+            let vw0 = vmulq_s16(v0, vld1q_s16(wp.add(i)));
+            s0 = vmlal_s16(s0, vget_low_s16(vw0), vget_low_s16(v0));
+            s1 = vmlal_high_s16(s1, vw0, v0);
+
+            let v1 = vminq_s16(vmaxq_s16(vld1q_s16(ap.add(i + 8)), zero), v255);
+            let vw1 = vmulq_s16(v1, vld1q_s16(wp.add(i + 8)));
+            s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
+            s3 = vmlal_high_s16(s3, vw1, v1);
+
+            i += 16;
+        }
+        vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)))
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    sc_dot_screlu(acc, w, hl)
+}
+
+/// Overflow-free AArch64 NEON SCReLU dot product:
+/// `sum_{i=0..hl} clamp(acc[i], 0, 255)^2 * w[i]`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    use std::arch::aarch64::*;
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 16 == 0);
+    let ap = acc.as_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = vdupq_n_s16(0);
+        let v255 = vdupq_n_s16(QA as i16);
+        let mut s0 = vdupq_n_s32(0);
+        let mut s1 = vdupq_n_s32(0);
+        let mut s2 = vdupq_n_s32(0);
+        let mut s3 = vdupq_n_s32(0);
+        let mut i = 0usize;
+        while i < hl {
+            let v0 = vminq_s16(vmaxq_s16(vld1q_s16(ap.add(i)), zero), v255);
+            let w0 = vld1q_s16(wp.add(i));
+            let sq0_lo = vmull_s16(vget_low_s16(v0), vget_low_s16(v0));
+            let sq0_hi = vmull_high_s16(v0, v0);
+            s0 = vmlaq_s32(s0, sq0_lo, vmovl_s16(vget_low_s16(w0)));
+            s1 = vmlaq_s32(s1, sq0_hi, vmovl_high_s16(w0));
+
+            let v1 = vminq_s16(vmaxq_s16(vld1q_s16(ap.add(i + 8)), zero), v255);
+            let w1 = vld1q_s16(wp.add(i + 8));
+            let sq1_lo = vmull_s16(vget_low_s16(v1), vget_low_s16(v1));
+            let sq1_hi = vmull_high_s16(v1, v1);
+            s2 = vmlaq_s32(s2, sq1_lo, vmovl_s16(vget_low_s16(w1)));
+            s3 = vmlaq_s32(s3, sq1_hi, vmovl_high_s16(w1));
+
+            i += 16;
+        }
+        vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)))
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    let mut sum = 0i32;
+    for i in 0..hl {
+        let v = (acc[i] as i32).clamp(0, QA);
+        sum += v * v * (w[i] as i32);
+    }
+    sum
+}
+
+// ---------------------------------------------------------------- Finny cache
+
+/// Per-searcher Finny cache: 2 perspectives x 2 mirror states x 10 king buckets
+/// = 40 entries (~85 KB total, L2-resident).
+#[derive(Clone, Copy)]
+struct ScreluFinnyEntry {
+    acc: [i16; MAX_HL],
+    bb: [Bitboard; 12],
+    generation: u64,
+}
+
+impl ScreluFinnyEntry {
+    const fn empty() -> ScreluFinnyEntry {
+        ScreluFinnyEntry {
+            acc: [0; MAX_HL],
+            bb: [0; 12],
+            generation: u64::MAX,
+        }
+    }
+}
+
+pub struct ScreluFinny {
+    entries: Box<[ScreluFinnyEntry]>, // 2 * 2 * INPUT_BUCKETS = 40
+}
+
+impl ScreluFinny {
+    pub fn new() -> ScreluFinny {
+        ScreluFinny {
+            entries: vec![ScreluFinnyEntry::empty(); 2 * 2 * INPUT_BUCKETS].into_boxed_slice(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for e in self.entries.iter_mut() {
+            e.generation = u64::MAX;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Network
+
+pub struct ScreluNet {
+    hl: usize,     // 768, 1024, or 1536
+    l0w: Vec<i16>, // INPUT_SIZE * hl
+    l0b: [i16; MAX_HL],
+    l1w: Vec<i16>, // OUTPUT_BUCKETS * 2 * hl
+    l1b: [i16; OUTPUT_BUCKETS],
+    /// True when every `l1w` weight satisfies `|w| <= 128`, enabling the
+    /// 2x faster overflow-free `vmulq_s16` + `vmlal_s16` NEON path.
+    fast_l1: bool,
+}
+
+fn detect_hl(len: u64) -> Option<usize> {
+    if len == NET_768_UNPADDED as u64 || len == NET_768_PADDED as u64 {
+        Some(768)
+    } else if len == NET_1024_UNPADDED as u64 || len == NET_1024_PADDED as u64 {
+        Some(1024)
+    } else if len == NET_1536_UNPADDED as u64 || len == NET_1536_PADDED as u64 {
+        Some(1536)
+    } else {
+        None
+    }
+}
+
+impl ScreluNet {
+    pub fn from_bytes(bytes: &[u8]) -> Result<ScreluNet, String> {
+        let Some(hl) = detect_hl(bytes.len() as u64) else {
+            return Err(format!(
+                "screlu: unexpected file size {} (want 768: {}/{}, 1024: {}/{}, or 1536: {}/{})",
+                bytes.len(),
+                NET_768_UNPADDED,
+                NET_768_PADDED,
+                NET_1024_UNPADDED,
+                NET_1024_PADDED,
+                NET_1536_UNPADDED,
+                NET_1536_PADDED
+            ));
+        };
+        let mut off = 0usize;
+        let mut read_i16s = |n: usize| -> Vec<i16> {
+            let slice = &bytes[off..off + 2 * n];
+            off += 2 * n;
+            slice
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+        let l0w = read_i16s(INPUT_SIZE * hl);
+        let l0b_vec = read_i16s(hl);
+        let l1w = read_i16s(OUTPUT_BUCKETS * 2 * hl);
+        let l1b_vec = read_i16s(OUTPUT_BUCKETS);
+
+        let mut l0b = [0i16; MAX_HL];
+        l0b[..hl].copy_from_slice(&l0b_vec);
+        let l1b: [i16; OUTPUT_BUCKETS] = l1b_vec.try_into().unwrap();
+        let fast_l1 = l1w.iter().all(|&w| w.unsigned_abs() <= 128);
+        Ok(ScreluNet {
+            hl,
+            l0w,
+            l0b,
+            l1w,
+            l1b,
+            fast_l1,
+        })
+    }
+
+    #[inline]
+    fn mirror_bit(ksq: u8) -> usize {
+        (file_of(ksq) > 3) as usize
+    }
+
+    #[inline]
+    fn bucket_of(persp: usize, ksq: u8) -> usize {
+        let ok = (ksq as usize) ^ (persp * 56);
+        BUCKET_TABLE[ok]
+    }
+
+    #[inline]
+    fn feature(pc: u8, sq: u8, ksq: u8, persp: usize) -> usize {
+        let ok = (ksq as usize) ^ (persp * 56);
+        let flip = if (ok & 7) > 3 { 7 } else { 0 };
+        let bucket = BUCKET_TABLE[ok];
+        let them = (piece_color(pc).idx() != persp) as usize;
+        let pt = piece_type(pc);
+        let osq = (sq as usize) ^ (persp * 56) ^ flip;
+        bucket * 768 + them * 384 + pt * 64 + osq
+    }
+
+    fn accumulate_into(
+        &self,
+        bb: &[Bitboard; 12],
+        ksq: u8,
+        persp: usize,
+        out: &mut [i16],
+    ) {
+        let mut adds = [0usize; 64];
+        let mut n = 0usize;
+        for pc in 0..12u8 {
+            let mut b = bb[pc as usize];
+            while b != 0 {
+                let s = pop_lsb(&mut b);
+                adds[n] = Self::feature(pc, s, ksq, persp);
+                n += 1;
+            }
+        }
+        sc_apply_multi(out, &self.l0b, &self.l0w, &[], &adds[..n], self.hl);
+    }
+
+    fn refresh_finny(
+        &self,
+        bb: &[Bitboard; 12],
+        ksq: u8,
+        persp: usize,
+        gen: u64,
+        finny: &mut ScreluFinny,
+        out: &mut [i16],
+    ) {
+        let hl = self.hl;
+        let mirror = Self::mirror_bit(ksq);
+        let bucket = Self::bucket_of(persp, ksq);
+        let slot = (persp * 2 + mirror) * INPUT_BUCKETS + bucket;
+        let fe = &mut finny.entries[slot];
+        if fe.generation != gen {
+            fe.acc[..hl].copy_from_slice(&self.l0b[..hl]);
+            fe.bb = [0; 12];
+            fe.generation = gen;
+        }
+        let mut subs = [0usize; 64];
+        let mut n_sub = 0usize;
+        let mut adds = [0usize; 64];
+        let mut n_add = 0usize;
+        for pc in 0..12u8 {
+            let old = fe.bb[pc as usize];
+            let cur = bb[pc as usize];
+            if old == cur {
+                continue;
+            }
+            let mut rem = old & !cur;
+            while rem != 0 {
+                let s = pop_lsb(&mut rem);
+                subs[n_sub] = Self::feature(pc, s, ksq, persp);
+                n_sub += 1;
+            }
+            let mut add = cur & !old;
+            while add != 0 {
+                let s = pop_lsb(&mut add);
+                adds[n_add] = Self::feature(pc, s, ksq, persp);
+                n_add += 1;
+            }
+            fe.bb[pc as usize] = cur;
+        }
+        if n_sub == 0 && n_add == 0 {
+            out[..hl].copy_from_slice(&fe.acc[..hl]);
+        } else {
+            sc_update_inplace_and_copy(
+                &mut fe.acc,
+                out,
+                &self.l0w,
+                &subs[..n_sub],
+                &adds[..n_add],
+                hl,
+            );
+        }
+    }
+
+    #[inline]
+    fn valid_entry(e: &Accumulator, gen: u64) -> bool {
+        e.computed && e.generation == gen && e.tag == TAG_SCRELU
+    }
+
+    fn ensure_with_finny(&self, pos: &mut Position, mut finny: Option<&mut ScreluFinny>) {
+        let hl = self.hl;
+        let ply = pos.history.len();
+        let gen = GENERATION.load(Ordering::Relaxed);
+        if Self::valid_entry(&pos.nnue_stack[ply], gen) {
+            return;
+        }
+
+        let mut base = None;
+        let mut j = ply;
+        while j > 0 {
+            j -= 1;
+            if Self::valid_entry(&pos.nnue_stack[j], gen) {
+                base = Some(j);
+                break;
+            }
+        }
+        let lo = base.map_or(0, |b| b + 1);
+        let Some(base_idx) = base else {
+            let bb = pos.bb;
+            let king_sq = pos.king_sq;
+            for persp in 0..2 {
+                let entry = &mut pos.nnue_stack[ply];
+                if let Some(ft) = finny.as_deref_mut() {
+                    self.refresh_finny(&bb, king_sq[persp], persp, gen, ft, &mut entry.acc[persp]);
+                } else {
+                    self.accumulate_into(&bb, king_sq[persp], persp, &mut entry.acc[persp]);
+                }
+                entry.king_sq[persp] = king_sq[persp];
+            }
+            pos.nnue_stack[ply].generation = gen;
+            pos.nnue_stack[ply].computed = true;
+            pos.nnue_stack[ply].tag = TAG_SCRELU;
+            pos.nnue_stack[ply].net_idx = 0;
+            return;
+        };
+
+        let king_sq = pos.king_sq;
+        let anc_king_sq = pos.nnue_stack[base_idx].king_sq;
+
+        let mut reuse = [false; 2];
+        for persp in 0..2 {
+            let moved = (lo..=ply).any(|k| pos.nnue_dirty[k].king_moved[persp]);
+            let same_frame = Self::mirror_bit(anc_king_sq[persp]) == Self::mirror_bit(king_sq[persp])
+                && Self::bucket_of(persp, anc_king_sq[persp]) == Self::bucket_of(persp, king_sq[persp]);
+            reuse[persp] = !moved || same_frame;
+        }
+
+        if reuse[0] || reuse[1] {
+            let (head, tail) = pos.nnue_stack.split_at_mut(ply);
+            let src = &head[base_idx];
+            let entry = &mut tail[0];
+            let dirty = &pos.nnue_dirty;
+
+            for persp in 0..2 {
+                if !reuse[persp] {
+                    continue;
+                }
+                let ksq = king_sq[persp];
+                if lo == ply {
+                    let d = dirty[ply];
+                    if d.n == 2 && !d.changes[0].2 && d.changes[1].2 {
+                        let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
+                        let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
+                        sc_copy_sub_add(
+                            &mut entry.acc[persp],
+                            &src.acc[persp],
+                            &self.l0w[i0 * hl..(i0 + 1) * hl],
+                            &self.l0w[i1 * hl..(i1 + 1) * hl],
+                            hl,
+                        );
+                        entry.king_sq[persp] = ksq;
+                        continue;
+                    }
+                    if d.n == 3 && !d.changes[0].2 && !d.changes[1].2 && d.changes[2].2 {
+                        let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
+                        let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
+                        let i2 = Self::feature(d.changes[2].0, d.changes[2].1, ksq, persp);
+                        sc_copy_sub2_add(
+                            &mut entry.acc[persp],
+                            &src.acc[persp],
+                            &self.l0w[i0 * hl..(i0 + 1) * hl],
+                            &self.l0w[i1 * hl..(i1 + 1) * hl],
+                            &self.l0w[i2 * hl..(i2 + 1) * hl],
+                            hl,
+                        );
+                        entry.king_sq[persp] = ksq;
+                        continue;
+                    }
+                }
+
+                let mut subs = [0usize; 32];
+                let mut n_sub = 0usize;
+                let mut adds = [0usize; 32];
+                let mut n_add = 0usize;
+                let mut overflow = false;
+                for k in lo..=ply {
+                    let d = dirty[k];
+                    for &(pc, sq, add) in &d.changes[..d.n as usize] {
+                        let idx = Self::feature(pc, sq, ksq, persp);
+                        if add {
+                            if n_add < adds.len() {
+                                adds[n_add] = idx;
+                                n_add += 1;
+                            } else {
+                                overflow = true;
+                            }
+                        } else if n_sub < subs.len() {
+                            subs[n_sub] = idx;
+                            n_sub += 1;
+                        } else {
+                            overflow = true;
+                        }
+                    }
+                }
+                if !overflow {
+                    sc_apply_multi(
+                        &mut entry.acc[persp],
+                        &src.acc[persp],
+                        &self.l0w,
+                        &subs[..n_sub],
+                        &adds[..n_add],
+                        hl,
+                    );
+                } else {
+                    entry.acc[persp][..hl].copy_from_slice(&src.acc[persp][..hl]);
+                    for k in lo..=ply {
+                        let d = dirty[k];
+                        for &(pc, sq, add) in &d.changes[..d.n as usize] {
+                            let idx = Self::feature(pc, sq, ksq, persp);
+                            let row = &self.l0w[idx * hl..(idx + 1) * hl];
+                            if add {
+                                for i in 0..hl {
+                                    entry.acc[persp][i] = entry.acc[persp][i].wrapping_add(row[i]);
+                                }
+                            } else {
+                                for i in 0..hl {
+                                    entry.acc[persp][i] = entry.acc[persp][i].wrapping_sub(row[i]);
+                                }
+                            }
+                        }
+                    }
+                }
+                entry.king_sq[persp] = ksq;
+            }
+        }
+
+        if !reuse[0] || !reuse[1] {
+            let bb = pos.bb;
+            for persp in 0..2 {
+                if !reuse[persp] {
+                    let entry = &mut pos.nnue_stack[ply];
+                    if let Some(ft) = finny.as_deref_mut() {
+                        self.refresh_finny(&bb, king_sq[persp], persp, gen, ft, &mut entry.acc[persp]);
+                    } else {
+                        self.accumulate_into(&bb, king_sq[persp], persp, &mut entry.acc[persp]);
+                    }
+                    entry.king_sq[persp] = king_sq[persp];
+                }
+            }
+        }
+        pos.nnue_stack[ply].generation = gen;
+        pos.nnue_stack[ply].computed = true;
+        pos.nnue_stack[ply].tag = TAG_SCRELU;
+        pos.nnue_stack[ply].net_idx = 0;
+    }
+
+    #[inline]
+    pub fn evaluate(&self, pos: &Position) -> i32 {
+        let hl = self.hl;
+        let pieces = pos.occ[2].count_ones() as usize;
+        let bucket = (pieces.saturating_sub(2) / 4).min(OUTPUT_BUCKETS - 1);
+        let stm = pos.stm.idx();
+        let cur = &pos.nnue_stack[pos.history.len()];
+        let w_off = bucket * 2 * hl;
+        let w_stm = &self.l1w[w_off..w_off + hl];
+        let w_ntm = &self.l1w[w_off + hl..w_off + 2 * hl];
+
+        let sum = if self.fast_l1 {
+            sc_dot_screlu_fast(&cur.acc[stm], w_stm, hl)
+                + sc_dot_screlu_fast(&cur.acc[stm ^ 1], w_ntm, hl)
+        } else {
+            sc_dot_screlu(&cur.acc[stm], w_stm, hl) + sc_dot_screlu(&cur.acc[stm ^ 1], w_ntm, hl)
+        };
+        let total = sum / QA + self.l1b[bucket] as i32;
+        let scale = SCRELU_SCALE.load(Ordering::Relaxed);
+        ((total * scale) / (QA * QB)).clamp(-20_000, 20_000)
+    }
+}
+
+// ---------------------------------------------------------------- Global state
+
+static NET: RwLock<Option<Arc<ScreluNet>>> = RwLock::new(None);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn is_screlu_size(len: u64) -> bool {
+    detect_hl(len).is_some()
+}
+
+pub fn load(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("screlu: read {path}: {e}"))?;
+    let net = ScreluNet::from_bytes(&bytes)?;
+    *NET.write().unwrap() = Some(Arc::new(net));
+    ENABLED.store(true, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(feature = "embed-screlu")]
+pub fn load_embedded() -> Result<(), String> {
+    let bytes = include_bytes!(env!("VESPER_EMBED_NET"));
+    let net = ScreluNet::from_bytes(bytes)?;
+    *NET.write().unwrap() = Some(Arc::new(net));
+    ENABLED.store(true, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn unload() {
+    ENABLED.store(false, Ordering::Relaxed);
+    *NET.write().unwrap() = None;
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn snapshot() -> Option<Arc<ScreluNet>> {
+    if !is_enabled() {
+        return None;
+    }
+    NET.read().unwrap().as_ref().map(Arc::clone)
+}
+
+#[inline]
+pub fn try_evaluate_with_finny(
+    pos: &mut Position,
+    net: &ScreluNet,
+    finny: Option<&mut ScreluFinny>,
+) -> i32 {
+    let ply = pos.history.len();
+    while pos.nnue_stack.len() <= ply {
+        pos.nnue_stack.push(Accumulator::new());
+        pos.nnue_dirty.push(crate::nnue::Dirty::empty());
+    }
+    net.ensure_with_finny(pos, finny);
+    net.evaluate(pos)
+}
+
+#[inline]
+pub fn try_evaluate(pos: &mut Position) -> Option<i32> {
+    if !is_enabled() {
+        return None;
+    }
+    let guard = NET.read().unwrap();
+    let net = guard.as_ref()?;
+    Some(try_evaluate_with_finny(pos, net, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_net(hl: usize, max_l1: i32) -> ScreluNet {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ (hl as u64);
+        let mut next_i16 = |lo: i32, hi: i32| -> i16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let span = (hi - lo + 1) as u64;
+            (lo + (x % span) as i32) as i16
+        };
+        let l0w: Vec<i16> = (0..INPUT_SIZE * hl).map(|_| next_i16(-120, 120)).collect();
+        let mut l0b = [0i16; MAX_HL];
+        for b in l0b[..hl].iter_mut() {
+            *b = next_i16(-40, 140);
+        }
+        let l1w: Vec<i16> = (0..OUTPUT_BUCKETS * 2 * hl)
+            .map(|_| next_i16(-max_l1, max_l1))
+            .collect();
+        let mut l1b = [0i16; OUTPUT_BUCKETS];
+        for b in l1b.iter_mut() {
+            *b = next_i16(-500, 500);
+        }
+        let fast_l1 = l1w.iter().all(|&w| w.unsigned_abs() <= 128);
+        ScreluNet {
+            hl,
+            l0w,
+            l0b,
+            l1w,
+            l1b,
+            fast_l1,
+        }
+    }
+
+    fn scalar_eval(net: &ScreluNet, pos: &Position) -> i32 {
+        let hl = net.hl;
+        let mut acc = [net.l0b; 2];
+        for persp in 0..2 {
+            let ksq = pos.king_sq[persp];
+            for pc in 0..12u8 {
+                let mut b = pos.bb[pc as usize];
+                while b != 0 {
+                    let s = pop_lsb(&mut b);
+                    let idx = ScreluNet::feature(pc, s, ksq, persp);
+                    let row = &net.l0w[idx * hl..(idx + 1) * hl];
+                    for i in 0..hl {
+                        acc[persp][i] = acc[persp][i].wrapping_add(row[i]);
+                    }
+                }
+            }
+        }
+        let pieces = pos.occ[2].count_ones() as usize;
+        let bucket = (pieces.saturating_sub(2) / 4).min(OUTPUT_BUCKETS - 1);
+        let stm = pos.stm.idx();
+        let w_off = bucket * 2 * hl;
+        let mut sum = 0i32;
+        for i in 0..hl {
+            let v_s = (acc[stm][i] as i32).clamp(0, QA);
+            let v_n = (acc[stm ^ 1][i] as i32).clamp(0, QA);
+            sum += v_s * v_s * net.l1w[w_off + i] as i32;
+            sum += v_n * v_n * net.l1w[w_off + hl + i] as i32;
+        }
+        let scale = SCRELU_SCALE.load(Ordering::Relaxed);
+        ((sum / QA + net.l1b[bucket] as i32) * scale) / (QA * QB)
+    }
+
+    #[test]
+    fn rejects_wrong_size() {
+        assert!(ScreluNet::from_bytes(&[0u8; 64]).is_err());
+        assert!(is_screlu_size(NET_768_UNPADDED as u64));
+        assert!(is_screlu_size(NET_768_PADDED as u64));
+        assert!(is_screlu_size(NET_1024_UNPADDED as u64));
+        assert!(is_screlu_size(NET_1024_PADDED as u64));
+        assert!(is_screlu_size(NET_1536_UNPADDED as u64));
+        assert!(is_screlu_size(NET_1536_PADDED as u64));
+    }
+
+    #[test]
+    fn simd_and_finny_match_scalar_reference() {
+        for &(hl, max_l1, expect_fast) in &[
+            (768, 128, true),
+            (1024, 128, true),
+            (1024, 200, false),
+            (1536, 128, true),
+            (1536, 200, false),
+        ] {
+            let net = synthetic_net(hl, max_l1);
+            assert_eq!(net.fast_l1, expect_fast);
+            let mut finny = ScreluFinny::new();
+            let fens = [
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+                "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+                "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+            ];
+            for fen in fens {
+                let mut pos = Position::from_fen(fen);
+                let want = scalar_eval(&net, &pos).clamp(-20_000, 20_000);
+                let got = try_evaluate_with_finny(&mut pos, &net, Some(&mut finny));
+                assert_eq!(got, want, "root eval mismatch (hl={hl}, max_l1={max_l1}) for {fen}");
+
+                let mut ml = crate::movegen::MoveList::new();
+                pos.generate_pseudo(&mut ml);
+                for i in 0..ml.len {
+                    let m = ml.get(i);
+                    pos.make_move(m);
+                    if !pos.in_check(pos.stm.flip()) {
+                        let child_fen = pos.fen();
+                        let mut p_child = Position::from_fen(&child_fen);
+                        let w2 = scalar_eval(&net, &p_child).clamp(-20_000, 20_000);
+                        let g2 = try_evaluate_with_finny(&mut p_child, &net, Some(&mut finny));
+                        assert_eq!(
+                            g2, w2,
+                            "finny mismatch (hl={hl}, max_l1={max_l1}) after {} in {fen}",
+                            m.to_uci()
+                        );
+                    }
+                    pos.unmake_move(m);
+                }
+            }
+        }
+    }
+}

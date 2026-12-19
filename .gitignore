@@ -1,0 +1,34 @@
+# Build artifacts
+/target/
+/PGO_TARGET/
+*.profraw
+*.profdata
+
+# Python & local env
+/.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local compiler flags (keep CI portable)
+/.cargo/
+
+# External engines, vendored third-party code & large local data/weights
+/Chromatique-v4 copy 2/
+/vendor/
+/tools/bin/
+/tools/nets/
+/tools/data/
+/tools/runs/
+/tools/*.bin
+/tools/*.nnue
+/tools/*.jsonl
+/tools/*.pgn
+/tools/*.npz
+/tools/*.pt
+/tools/*.log
+
+# Internal dev logs & review dumps
+/HANDOFF.md
+/MIDTERM_SUMMARY.md
+/tempest_core_code_for_review.*
