@@ -14,9 +14,8 @@ name = "vesper"
 path = "src/main.rs"
 
 [dependencies]
-# Version A's evaluation core. Vendored so builds stay offline and the exact
-# parser/inference used for the SF18 net is pinned with the source tree.
-nnue-rs = { path = "vendor/nnue-rs", optional = true }
+# Optional SF18 SFNNv10 evaluation backend from crates.io (enabled by `eval-sf18`).
+nnue-rs = { version = "0.4.2", optional = true }
 
 [features]
 # Embed Tempest/Vesper's original SCReLU NNUE (override path with VESPER_NET).
