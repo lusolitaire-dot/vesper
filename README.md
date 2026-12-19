@@ -1,4 +1,8 @@
-# Vesper
+<p align="center">
+  <img src="assets/vesper-logo.jpg" alt="Vesper" width="200" />
+</p>
+
+<h1 align="center">Vesper</h1>
 
 **Vesper** is a from-scratch, aggressively styled **Rust chess engine** with its own Bullet-trained **SCReLU NNUE**, tuned for high throughput on Apple Silicon (**3.35× faster than Stockfish 19** at 1T on M1) and near-parity branching efficiency (**`1.0008×` SF19** asymptotic `d6→d14` per-ply EBF).
 
