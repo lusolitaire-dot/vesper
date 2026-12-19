@@ -1333,6 +1333,7 @@ impl Dirty {
 /// from the nearest computed ancestor plus the recorded move deltas, and is
 /// never modified again afterwards, so `unmake_move` costs nothing. `generation`
 /// guards against reusing state built for a different net.
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Accumulator {
     pub(crate) acc: [[i16; ACC_MAX]; 2],
