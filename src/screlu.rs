@@ -745,7 +745,7 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
 #[inline]
 fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     use std::arch::x86_64::*;
-    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 32 == 0);
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 64 == 0);
     let ap = acc.as_ptr();
     let wp = w.as_ptr();
     unsafe {
@@ -753,6 +753,8 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
         let v255 = _mm256_set1_epi16(QA as i16);
         let mut s0 = _mm256_setzero_si256();
         let mut s1 = _mm256_setzero_si256();
+        let mut s2 = _mm256_setzero_si256();
+        let mut s3 = _mm256_setzero_si256();
         let mut i = 0usize;
         while i < hl {
             let v0 = _mm256_min_epi16(
@@ -769,9 +771,26 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
             let vw1 = _mm256_mullo_epi16(v1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i));
             s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vw1, v1));
 
-            i += 32;
+            let v2 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(ap.add(i + 32) as *const __m256i), zero),
+                v255,
+            );
+            let vw2 = _mm256_mullo_epi16(v2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i));
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vw2, v2));
+
+            let v3 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(ap.add(i + 48) as *const __m256i), zero),
+                v255,
+            );
+            let vw3 = _mm256_mullo_epi16(v3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i));
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vw3, v3));
+
+            i += 64;
         }
-        hsum256_epi32(_mm256_add_epi32(s0, s1))
+        hsum256_epi32(_mm256_add_epi32(
+            _mm256_add_epi32(s0, s1),
+            _mm256_add_epi32(s2, s3),
+        ))
     }
 }
 

@@ -28,7 +28,7 @@ jobs:
           - os: windows-latest
             asset: vesper-windows-x86_64-avx2.exe
             bin: target/release/vesper.exe
-            rustflags: -C target-feature=+avx2,+fma,+bmi2,+popcnt
+            rustflags: -C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt
           - os: windows-latest
             asset: vesper-windows-x86_64-popcnt.exe
             bin: target/release/vesper.exe
@@ -36,7 +36,7 @@ jobs:
           - os: ubuntu-latest
             asset: vesper-linux-x86_64-avx2
             bin: target/release/vesper
-            rustflags: -C target-feature=+avx2,+fma,+bmi2,+popcnt
+            rustflags: -C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt
           - os: macos-latest
             asset: vesper-macos-arm64
             bin: target/release/vesper
@@ -46,6 +46,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
 
@@ -66,12 +68,37 @@ jobs:
           fi
           ls -lh net.bin
 
-      - name: Build self-contained binary
+      - name: Build self-contained PGO binary
         shell: bash
         env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
+          BASE_RUSTFLAGS: ${{ matrix.rustflags }}
           VESPER_NET: ${{ github.workspace }}/net.bin
-        run: cargo build --release --features embed-screlu
+          PGO_DIR: ${{ github.workspace }}/pgo-data
+          MERGED_PROFDATA: ${{ github.workspace }}/merged.profdata
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          rm -rf "$PGO_DIR" "$MERGED_PROFDATA"
+          mkdir -p "$PGO_DIR"
+
+          echo "=== PGO Step 1: Instrumented build ==="
+          RUSTFLAGS="$BASE_RUSTFLAGS -C profile-generate=$PGO_DIR" \
+            cargo build --release --features embed-screlu
+
+          echo "=== PGO Step 2: Profile collection (bench 12) ==="
+          "./$BIN" bench 12
+
+          echo "=== PGO Step 3: Merge profdata ==="
+          HOST_TRIPLE="$(rustc -vV | awk '/host:/{print $2}')"
+          PROFDATA="$(rustc --print sysroot)/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+          if [ ! -x "$PROFDATA" ] && [ -f "$PROFDATA.exe" ]; then
+            PROFDATA="$PROFDATA.exe"
+          fi
+          "$PROFDATA" merge -o "$MERGED_PROFDATA" "$PGO_DIR"
+
+          echo "=== PGO Step 4: Optimized PGO rebuild ==="
+          RUSTFLAGS="$BASE_RUSTFLAGS -C profile-use=$MERGED_PROFDATA -C llvm-args=-pgo-warn-missing-function=false" \
+            cargo build --release --features embed-screlu
 
       - name: Smoke test
         shell: bash

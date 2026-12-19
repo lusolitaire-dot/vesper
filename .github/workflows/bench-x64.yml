@@ -1,0 +1,166 @@
+name: Bench x86_64
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Hardware info
+        run: lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 5
+
+      - name: Download Vesper v2 net and Stockfish AVX2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.0.0/vesper-v2-1024x10hm.bin" -o net.bin
+          ls -lh net.bin
+
+          SF_URL="$(curl -sL https://api.github.com/repos/official-stockfish/Stockfish/releases/latest | python3 -c '
+          import sys, json
+          d = json.load(sys.stdin)
+          assets = d.get("assets", [])
+          pick = next((a["browser_download_url"] for a in assets if a["name"] == "stockfish-ubuntu-x86-64-avx2.tar"), None)
+          if not pick:
+              pick = next((a["browser_download_url"] for a in assets if "ubuntu" in a["name"] and "avx2" in a["name"] and a["name"].endswith(".tar")), "")
+          print(pick)
+          ')"
+          echo "Downloading Stockfish: $SF_URL"
+          curl -fL "$SF_URL" -o stockfish.tar
+          mkdir -p sf
+          tar -xf stockfish.tar -C sf
+          SF_BIN="$(find sf -type f -name 'stockfish*' ! -name '*.tar' | head -n 1)"
+          chmod +x "$SF_BIN"
+          cp "$SF_BIN" ./stockfish-avx2
+          ls -lh ./stockfish-avx2
+
+      - name: Build Vesper SSE2, AVX2, and AVX2+PGO
+        env:
+          VESPER_NET: ${{ github.workspace }}/net.bin
+        run: |
+          set -euo pipefail
+          echo "=== Building vesper-sse2 ==="
+          RUSTFLAGS="-C target-feature=+popcnt,+sse4.2" \
+            cargo build --release --features embed-screlu
+          cp target/release/vesper ./vesper-sse2
+
+          echo "=== Building vesper-avx2 ==="
+          RUSTFLAGS="-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt" \
+            cargo build --release --features embed-screlu
+          cp target/release/vesper ./vesper-avx2
+
+          echo "=== Building vesper-avx2-pgo ==="
+          PGO_DIR="$PWD/pgo-data"
+          rm -rf "$PGO_DIR" "$PWD/merged.profdata"
+          mkdir -p "$PGO_DIR"
+          RUSTFLAGS="-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt -C profile-generate=$PGO_DIR" \
+            cargo build --release --features embed-screlu
+          ./target/release/vesper bench 12
+          HOST_TRIPLE="$(rustc -vV | awk '/host:/{print $2}')"
+          PROFDATA="$(rustc --print sysroot)/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+          "$PROFDATA" merge -o "$PWD/merged.profdata" "$PGO_DIR"
+          RUSTFLAGS="-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt -C profile-use=$PWD/merged.profdata -C llvm-args=-pgo-warn-missing-function=false" \
+            cargo build --release --features embed-screlu
+          cp target/release/vesper ./vesper-avx2-pgo
+
+          ls -lh ./vesper-sse2 ./vesper-avx2 ./vesper-avx2-pgo
+
+      - name: Run head-to-head x86_64 NPS benchmark
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          KIWIPETE = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+
+          def run_bench(path):
+              r = subprocess.run([path, "bench", "12"], capture_output=True, text=True, timeout=60)
+              out = (r.stdout + "\n" + r.stderr).strip().splitlines()
+              last = out[-1] if out else ""
+              print(f"  {path:20s} bench 12 -> {last}", flush=True)
+
+          def run_uci(path, threads, hash_mb=64, movetime=1000):
+              p = subprocess.Popen(
+                  [path],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+                  bufsize=1,
+              )
+              def send(cmd):
+                  p.stdin.write(cmd + "\n")
+                  p.stdin.flush()
+              def wait_for(token):
+                  while True:
+                      line = p.stdout.readline()
+                      if not line:
+                          break
+                      if token in line:
+                          return line
+              send("uci")
+              wait_for("uciok")
+              send(f"setoption name Hash value {hash_mb}")
+              send(f"setoption name Threads value {threads}")
+              send("isready")
+              wait_for("readyok")
+              send(f"position fen {KIWIPETE}")
+              send(f"go movetime {movetime}")
+              best = {"depth": 0, "nodes": 0, "nps": 0, "time": 0}
+              while True:
+                  line = p.stdout.readline()
+                  if not line:
+                      break
+                  if line.startswith("info ") and " nodes " in line and " nps " in line:
+                      md = re.search(r"\bdepth (\d+)", line)
+                      mn = re.search(r"\bnodes (\d+)", line)
+                      mp = re.search(r"\bnps (\d+)", line)
+                      mt = re.search(r"\btime (\d+)", line)
+                      if mn and mp:
+                          best["depth"] = int(md.group(1)) if md else best["depth"]
+                          best["nodes"] = int(mn.group(1))
+                          best["nps"] = int(mp.group(1))
+                          best["time"] = int(mt.group(1)) if mt else best["time"]
+                  if line.startswith("bestmove "):
+                      break
+              send("quit")
+              p.wait(timeout=10)
+              return best
+
+          print("=== Vesper bench 12 ===")
+          for name in ["./vesper-sse2", "./vesper-avx2", "./vesper-avx2-pgo"]:
+              run_bench(name)
+
+          engines = [
+              ("vesper-sse2", "./vesper-sse2"),
+              ("vesper-avx2", "./vesper-avx2"),
+              ("vesper-avx2-pgo", "./vesper-avx2-pgo"),
+              ("stockfish-avx2", "./stockfish-avx2"),
+          ]
+
+          for threads in (1, 4):
+              print(f"\n=== Kiwipete go movetime 1000 ({threads}T, Hash 64) ===")
+              results = {}
+              for label, path in engines:
+                  res = run_uci(path, threads)
+                  results[label] = res
+              sf_nps = results["stockfish-avx2"]["nps"] or 1
+              for label, _ in engines:
+                  r = results[label]
+                  ratio = r["nps"] / sf_nps
+                  print(
+                      f"  {label:18s} | d{r['depth']:2d} | {r['nodes']:>10,} nodes | {r['nps']:>10,} NPS | {ratio:5.2f}x SF",
+                      flush=True,
+                  )
+          PY
