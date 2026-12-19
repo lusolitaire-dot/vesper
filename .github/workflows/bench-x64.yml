@@ -18,9 +18,7 @@ jobs:
       - name: Hardware info
         run: lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 5
 
-      - name: Download Vesper v2 net and Stockfish AVX2
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Download Vesper v2 net and Stockfish 19
         run: |
           set -euo pipefail
           curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.0.0/vesper-v2-1024x10hm.bin" -o net.bin
@@ -37,14 +35,76 @@ jobs:
           fi
           echo "Picked Stockfish binary: $SF_BIN"
           chmod +x "$SF_BIN"
-          cp "$SF_BIN" ./stockfish-avx2
-          ls -lh ./stockfish-avx2
+          cp "$SF_BIN" ./stockfish-19
+          ls -lh ./stockfish-19
 
-      - name: Build Vesper SSE2, AVX2, and AVX2+PGO
+      - name: Build Vesper SSE2, AVX2, AVX2+PGO, and AVX-512+PGO
         env:
           VESPER_NET: ${{ github.workspace }}/net.bin
         run: |
           set -euo pipefail
+          HOST_TRIPLE="$(rustc -vV | awk '/host:/{print $2}')"
+          PROFDATA="$(rustc --print sysroot)/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
+
+          collect_pgo() {
+            local base_flags="$1"
+            local out_bin="$2"
+            local pgo_dir="$PWD/pgo-data"
+            local merged="$PWD/merged.profdata"
+            rm -rf "$pgo_dir" "$merged"
+            mkdir -p "$pgo_dir"
+            RUSTFLAGS="$base_flags -C profile-generate=$pgo_dir" \
+              cargo build --release --features embed-screlu
+            LLVM_PROFILE_FILE="$pgo_dir/train_%p_%m.profraw" python3 - <<'PY'
+          import subprocess
+          p = subprocess.Popen(
+              ["./target/release/vesper"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.DEVNULL,
+              text=True,
+              bufsize=1,
+          )
+          def send(cmd, wait_prefix=None):
+              p.stdin.write(cmd + "\n")
+              p.stdin.flush()
+              if wait_prefix is None:
+                  return
+              while True:
+                  line = p.stdout.readline()
+                  if not line:
+                      break
+                  if line.startswith(wait_prefix):
+                      break
+          send("uci", "uciok")
+          send("setoption name Hash value 64")
+          send("isready", "readyok")
+          send("bench", "bench nodes")
+          send("ucinewgame")
+          positions = [
+              ("startpos", "go depth 12"),
+              ("fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "go depth 12"),
+              ("fen 8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", "go depth 14"),
+              ("fen r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", "go depth 12"),
+          ]
+          for pos, go in positions:
+              send(f"position {pos}")
+              send(go, "bestmove ")
+          send("setoption name Threads value 4")
+          send("isready", "readyok")
+          send("position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+          send("go depth 12", "bestmove ")
+          send("quit")
+          p.wait(timeout=30)
+          PY
+            ls -lh "$pgo_dir"
+            "$PROFDATA" merge -o "$merged" "$pgo_dir"
+            ls -lh "$merged"
+            RUSTFLAGS="$base_flags -C profile-use=$merged -C llvm-args=-pgo-warn-missing-function=false" \
+              cargo build --release --features embed-screlu
+            cp target/release/vesper "$out_bin"
+          }
+
           echo "=== Building vesper-sse2 ==="
           RUSTFLAGS="-C target-feature=+popcnt,+sse4.2" \
             cargo build --release --features embed-screlu
@@ -56,37 +116,44 @@ jobs:
           cp target/release/vesper ./vesper-avx2
 
           echo "=== Building vesper-avx2-pgo ==="
-          PGO_DIR="$PWD/pgo-data"
-          rm -rf "$PGO_DIR" "$PWD/merged.profdata"
-          mkdir -p "$PGO_DIR"
-          RUSTFLAGS="-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt -C profile-generate=$PGO_DIR" \
-            cargo build --release --features embed-screlu
-          ./target/release/vesper bench 12
-          HOST_TRIPLE="$(rustc -vV | awk '/host:/{print $2}')"
-          PROFDATA="$(rustc --print sysroot)/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata"
-          "$PROFDATA" merge -o "$PWD/merged.profdata" "$PGO_DIR"
-          RUSTFLAGS="-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt -C profile-use=$PWD/merged.profdata -C llvm-args=-pgo-warn-missing-function=false" \
-            cargo build --release --features embed-screlu
-          cp target/release/vesper ./vesper-avx2-pgo
+          collect_pgo "-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt" ./vesper-avx2-pgo
 
-          ls -lh ./vesper-sse2 ./vesper-avx2 ./vesper-avx2-pgo
+          echo "=== Building vesper-avx512-pgo ==="
+          collect_pgo "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx2,+fma,+bmi1,+bmi2,+popcnt" ./vesper-avx512-pgo
+
+          ls -lh ./vesper-sse2 ./vesper-avx2 ./vesper-avx2-pgo ./vesper-avx512-pgo
 
       - name: Run head-to-head x86_64 NPS benchmark
         run: |
           python3 - <<'PY'
           import re
           import subprocess
-          import sys
 
           KIWIPETE = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
 
-          def run_bench(path):
-              r = subprocess.run([path, "bench", "12"], capture_output=True, text=True, timeout=60)
-              out = (r.stdout + "\n" + r.stderr).strip().splitlines()
-              last = out[-1] if out else ""
-              print(f"  {path:20s} bench 12 -> {last}", flush=True)
+          def sf_compiler(path):
+              p = subprocess.Popen(
+                  [path],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+                  bufsize=1,
+              )
+              p.stdin.write("compiler\nquit\n")
+              p.stdin.flush()
+              out = p.stdout.read()
+              p.wait(timeout=10)
+              print("=== Stockfish 19 compiler info ===")
+              print(out.strip(), flush=True)
 
-          def run_uci(path, threads, hash_mb=64, movetime=1000):
+          def run_bench(path):
+              r = subprocess.run([path, "bench"], capture_output=True, text=True, timeout=60)
+              lines = [ln for ln in (r.stdout + "\n" + r.stderr).splitlines() if ln.strip()]
+              last = lines[-1] if lines else "<empty>"
+              print(f"  {path:22s} -> {last}", flush=True)
+
+          def run_uci(path, threads, hash_mb=64, movetime=3000):
               p = subprocess.Popen(
                   [path],
                   stdin=subprocess.PIPE,
@@ -134,29 +201,32 @@ jobs:
               p.wait(timeout=10)
               return best
 
-          print("=== Vesper bench 12 ===")
-          for name in ["./vesper-sse2", "./vesper-avx2", "./vesper-avx2-pgo"]:
+          sf_compiler("./stockfish-19")
+
+          print("\n=== Vesper bench ===")
+          for name in ["./vesper-sse2", "./vesper-avx2", "./vesper-avx2-pgo", "./vesper-avx512-pgo"]:
               run_bench(name)
 
           engines = [
               ("vesper-sse2", "./vesper-sse2"),
               ("vesper-avx2", "./vesper-avx2"),
               ("vesper-avx2-pgo", "./vesper-avx2-pgo"),
-              ("stockfish-avx2", "./stockfish-avx2"),
+              ("vesper-avx512-pgo", "./vesper-avx512-pgo"),
+              ("stockfish-19", "./stockfish-19"),
           ]
 
           for threads in (1, 4):
-              print(f"\n=== Kiwipete go movetime 1000 ({threads}T, Hash 64) ===")
+              print(f"\n=== Kiwipete go movetime 3000 ({threads}T, Hash 64) ===")
               results = {}
               for label, path in engines:
                   res = run_uci(path, threads)
                   results[label] = res
-              sf_nps = results["stockfish-avx2"]["nps"] or 1
+              sf_nps = results["stockfish-19"]["nps"] or 1
               for label, _ in engines:
                   r = results[label]
                   ratio = r["nps"] / sf_nps
                   print(
-                      f"  {label:18s} | d{r['depth']:2d} | {r['nodes']:>10,} nodes | {r['nps']:>10,} NPS | {ratio:5.2f}x SF",
+                      f"  {label:18s} | d{r['depth']:2d} | {r['nodes']:>11,} nodes | {r['time']:>5} ms | {r['nps']:>10,} NPS | {ratio:5.2f}x SF19",
                       flush=True,
                   )
           PY

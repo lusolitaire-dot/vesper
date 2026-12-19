@@ -80,13 +80,22 @@ unsafe fn hsum128_epi32(v: std::arch::x86_64::__m128i) -> i32 {
     _mm_cvtsi128_si32(_mm_add_epi32(sum64, shuf2))
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", target_feature = "avx512bw")))]
 #[inline(always)]
 unsafe fn hsum256_epi32(v: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
     let lo = _mm256_castsi256_si128(v);
     let hi = _mm256_extracti128_si256::<1>(v);
     hsum128_epi32(_mm_add_epi32(lo, hi))
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline(always)]
+unsafe fn hsum512_epi32(v: std::arch::x86_64::__m512i) -> i32 {
+    use std::arch::x86_64::*;
+    let lo = _mm512_castsi512_si256(v);
+    let hi = _mm512_extracti64x4_epi64::<1>(v);
+    hsum256_epi32(_mm256_add_epi32(lo, hi))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -122,7 +131,38 @@ fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: u
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline(always)]
+fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
+    use std::arch::x86_64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 64 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_sub = sub.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = _mm512_loadu_si512(s.add(i) as *const __m512i);
+            let v1 = _mm512_loadu_si512(s.add(i + 32) as *const __m512i);
+            let x0 = _mm512_loadu_si512(p_sub.add(i) as *const __m512i);
+            let x1 = _mm512_loadu_si512(p_sub.add(i + 32) as *const __m512i);
+            let y0 = _mm512_loadu_si512(p_add.add(i) as *const __m512i);
+            let y1 = _mm512_loadu_si512(p_add.add(i + 32) as *const __m512i);
+            _mm512_storeu_si512(
+                d.add(i) as *mut __m512i,
+                _mm512_add_epi16(_mm512_sub_epi16(v0, x0), y0),
+            );
+            _mm512_storeu_si512(
+                d.add(i + 32) as *mut __m512i,
+                _mm512_add_epi16(_mm512_sub_epi16(v1, x1), y1),
+            );
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline(always)]
 fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
     use std::arch::x86_64::*;
@@ -155,7 +195,7 @@ fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: u
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(target_feature = "avx512bw")))]
 #[inline(always)]
 fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
     use std::arch::x86_64::*;
@@ -233,7 +273,50 @@ fn sc_copy_sub2_add(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline(always)]
+fn sc_copy_sub2_add(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 64 == 0);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let p_s1 = sub1.as_ptr();
+    let p_s2 = sub2.as_ptr();
+    let p_add = add.as_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let v0 = _mm512_loadu_si512(s.add(i) as *const __m512i);
+            let v1 = _mm512_loadu_si512(s.add(i + 32) as *const __m512i);
+            let r0 = _mm512_sub_epi16(
+                _mm512_sub_epi16(v0, _mm512_loadu_si512(p_s1.add(i) as *const __m512i)),
+                _mm512_loadu_si512(p_s2.add(i) as *const __m512i),
+            );
+            let r1 = _mm512_sub_epi16(
+                _mm512_sub_epi16(v1, _mm512_loadu_si512(p_s1.add(i + 32) as *const __m512i)),
+                _mm512_loadu_si512(p_s2.add(i + 32) as *const __m512i),
+            );
+            _mm512_storeu_si512(
+                d.add(i) as *mut __m512i,
+                _mm512_add_epi16(r0, _mm512_loadu_si512(p_add.add(i) as *const __m512i)),
+            );
+            _mm512_storeu_si512(
+                d.add(i + 32) as *mut __m512i,
+                _mm512_add_epi16(r1, _mm512_loadu_si512(p_add.add(i + 32) as *const __m512i)),
+            );
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline(always)]
 fn sc_copy_sub2_add(
     dst: &mut [i16],
@@ -294,7 +377,7 @@ fn sc_copy_sub2_add(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(target_feature = "avx512bw")))]
 #[inline(always)]
 fn sc_copy_sub2_add(
     dst: &mut [i16],
@@ -418,7 +501,44 @@ fn sc_apply_multi(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline]
+fn sc_apply_multi(
+    dst: &mut [i16],
+    src: &[i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(hl % 64 == 0);
+    let base = l0w.as_ptr();
+    let s = src.as_ptr();
+    let d = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = _mm512_loadu_si512(s.add(i) as *const __m512i);
+            let mut a1 = _mm512_loadu_si512(s.add(i + 32) as *const __m512i);
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
+                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
+                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+            }
+            _mm512_storeu_si512(d.add(i) as *mut __m512i, a0);
+            _mm512_storeu_si512(d.add(i + 32) as *mut __m512i, a1);
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline]
 fn sc_apply_multi(
     dst: &mut [i16],
@@ -463,7 +583,7 @@ fn sc_apply_multi(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(target_feature = "avx512bw")))]
 #[inline]
 fn sc_apply_multi(
     dst: &mut [i16],
@@ -582,7 +702,46 @@ fn sc_update_inplace_and_copy(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline]
+fn sc_update_inplace_and_copy(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    hl: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(hl % 64 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i < hl {
+        unsafe {
+            let mut a0 = _mm512_loadu_si512(d1.add(i) as *const __m512i);
+            let mut a1 = _mm512_loadu_si512(d1.add(i + 32) as *const __m512i);
+            for &idx in subs {
+                let r = base.add(idx * hl);
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
+                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl);
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
+                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+            }
+            _mm512_storeu_si512(d1.add(i) as *mut __m512i, a0);
+            _mm512_storeu_si512(d1.add(i + 32) as *mut __m512i, a1);
+            _mm512_storeu_si512(d2.add(i) as *mut __m512i, a0);
+            _mm512_storeu_si512(d2.add(i + 32) as *mut __m512i, a1);
+        }
+        i += 64;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline]
 fn sc_update_inplace_and_copy(
     acc: &mut [i16; MAX_HL],
@@ -631,7 +790,7 @@ fn sc_update_inplace_and_copy(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(target_feature = "avx512bw")))]
 #[inline]
 fn sc_update_inplace_and_copy(
     acc: &mut [i16; MAX_HL],
@@ -741,7 +900,60 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline]
+fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 128 == 0);
+    let ap = acc.as_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let v255 = _mm512_set1_epi16(QA as i16);
+        let mut s0 = _mm512_setzero_si512();
+        let mut s1 = _mm512_setzero_si512();
+        let mut s2 = _mm512_setzero_si512();
+        let mut s3 = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < hl {
+            let v0 = _mm512_min_epi16(
+                _mm512_max_epi16(_mm512_loadu_si512(ap.add(i) as *const __m512i), zero),
+                v255,
+            );
+            let vw0 = _mm512_mullo_epi16(v0, _mm512_loadu_si512(wp.add(i) as *const __m512i));
+            s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(vw0, v0));
+
+            let v1 = _mm512_min_epi16(
+                _mm512_max_epi16(_mm512_loadu_si512(ap.add(i + 32) as *const __m512i), zero),
+                v255,
+            );
+            let vw1 = _mm512_mullo_epi16(v1, _mm512_loadu_si512(wp.add(i + 32) as *const __m512i));
+            s1 = _mm512_add_epi32(s1, _mm512_madd_epi16(vw1, v1));
+
+            let v2 = _mm512_min_epi16(
+                _mm512_max_epi16(_mm512_loadu_si512(ap.add(i + 64) as *const __m512i), zero),
+                v255,
+            );
+            let vw2 = _mm512_mullo_epi16(v2, _mm512_loadu_si512(wp.add(i + 64) as *const __m512i));
+            s2 = _mm512_add_epi32(s2, _mm512_madd_epi16(vw2, v2));
+
+            let v3 = _mm512_min_epi16(
+                _mm512_max_epi16(_mm512_loadu_si512(ap.add(i + 96) as *const __m512i), zero),
+                v255,
+            );
+            let vw3 = _mm512_mullo_epi16(v3, _mm512_loadu_si512(wp.add(i + 96) as *const __m512i));
+            s3 = _mm512_add_epi32(s3, _mm512_madd_epi16(vw3, v3));
+
+            i += 128;
+        }
+        hsum512_epi32(_mm512_add_epi32(
+            _mm512_add_epi32(s0, s1),
+            _mm512_add_epi32(s2, s3),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline]
 fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     use std::arch::x86_64::*;
@@ -794,7 +1006,7 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(target_feature = "avx512bw")))]
 #[inline]
 fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     use std::arch::x86_64::*;
@@ -872,7 +1084,43 @@ fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline]
+fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 32 == 0);
+    let ap = acc.as_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let v255 = _mm512_set1_epi16(QA as i16);
+        let mut s0 = _mm512_setzero_si512();
+        let mut s1 = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < hl {
+            let v = _mm512_min_epi16(
+                _mm512_max_epi16(_mm512_loadu_si512(ap.add(i) as *const __m512i), zero),
+                v255,
+            );
+            let wv = _mm512_loadu_si512(wp.add(i) as *const __m512i);
+
+            let v_lo = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(v));
+            let w_lo = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(wv));
+            let sq_lo = _mm512_mullo_epi32(v_lo, v_lo);
+            s0 = _mm512_add_epi32(s0, _mm512_mullo_epi32(sq_lo, w_lo));
+
+            let v_hi = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64::<1>(v));
+            let w_hi = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64::<1>(wv));
+            let sq_hi = _mm512_mullo_epi32(v_hi, v_hi);
+            s1 = _mm512_add_epi32(s1, _mm512_mullo_epi32(sq_hi, w_hi));
+
+            i += 32;
+        }
+        hsum512_epi32(_mm512_add_epi32(s0, s1))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline]
 fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     use std::arch::x86_64::*;
@@ -910,7 +1158,7 @@ fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {
 
 #[cfg(not(any(
     target_arch = "aarch64",
-    all(target_arch = "x86_64", target_feature = "avx2")
+    all(target_arch = "x86_64", any(target_feature = "avx2", target_feature = "avx512bw"))
 )))]
 #[inline]
 fn sc_dot_screlu(acc: &[i16], w: &[i16], hl: usize) -> i32 {

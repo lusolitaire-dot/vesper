@@ -245,6 +245,30 @@ fn load_eval_path(path: &str) {
     }
 }
 
+pub fn run_bench() {
+    #[cfg(feature = "embed-screlu")]
+    if let Err(e) = crate::screlu::load_embedded() {
+        eprintln!("info string {e}");
+    }
+    #[cfg(feature = "embed-patricia")]
+    if let Err(e) = crate::patricia::load_embedded() {
+        eprintln!("info string {e}");
+    }
+    #[cfg(feature = "embed-net")]
+    if let Err(e) = crate::nnue::load_embedded() {
+        eprintln!("info string {e}");
+    }
+    #[cfg(feature = "embed-net")]
+    if let Err(e) = crate::chromatique::load() {
+        eprintln!("info string chromatique load failed: {e}");
+    }
+    let _ = crate::magics::magics();
+    let _ = crate::eval::tables();
+    let _ = crate::bitboard::tables();
+    let mut eng = Engine::new();
+    eng.bench();
+}
+
 pub fn run() {
     // The packaged `embed-net` build ships the base net inside the binary, so it
     // plays at NNUE strength with no `EvalFile` setup. Safe before `uci`: the
