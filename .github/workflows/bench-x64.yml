@@ -26,20 +26,16 @@ jobs:
           curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.0.0/vesper-v2-1024x10hm.bin" -o net.bin
           ls -lh net.bin
 
-          SF_URL="$(curl -sL https://api.github.com/repos/official-stockfish/Stockfish/releases/latest | python3 -c '
-          import sys, json
-          d = json.load(sys.stdin)
-          assets = d.get("assets", [])
-          pick = next((a["browser_download_url"] for a in assets if a["name"] == "stockfish-ubuntu-x86-64-avx2.tar"), None)
-          if not pick:
-              pick = next((a["browser_download_url"] for a in assets if "ubuntu" in a["name"] and "avx2" in a["name"] and a["name"].endswith(".tar")), "")
-          print(pick)
-          ')"
+          SF_URL="https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz"
           echo "Downloading Stockfish: $SF_URL"
-          curl -fL "$SF_URL" -o stockfish.tar
+          curl -fL "$SF_URL" -o stockfish.tar.gz
           mkdir -p sf
-          tar -xf stockfish.tar -C sf
-          SF_BIN="$(find sf -type f -name 'stockfish*' ! -name '*.tar' | head -n 1)"
+          tar -xzf stockfish.tar.gz -C sf
+          SF_BIN="$(find sf -type f -name 'stockfish*' ! -name '*.tar*' ! -name '*.txt' ! -name '*.md' -executable | head -n 1)"
+          if [ -z "$SF_BIN" ]; then
+            SF_BIN="$(find sf -type f -name 'stockfish*' ! -name '*.tar*' ! -name '*.txt' ! -name '*.md' | head -n 1)"
+          fi
+          echo "Picked Stockfish binary: $SF_BIN"
           chmod +x "$SF_BIN"
           cp "$SF_BIN" ./stockfish-avx2
           ls -lh ./stockfish-avx2
