@@ -27,4 +27,10 @@ jobs:
         if: runner.os == 'Linux' && runner.arch == 'X64'
         env:
           RUSTFLAGS: -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx2,+fma,+bmi1,+bmi2,+popcnt
-        run: cargo test --release
+        run: |
+          if grep -qw avx512bw /proc/cpuinfo; then
+            cargo test --release
+          else
+            echo "Runner CPU lacks AVX-512BW; verifying compilation only."
+            cargo test --release --no-run
+          fi
