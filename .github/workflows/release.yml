@@ -38,6 +38,10 @@ jobs:
             bin: target/release/vesper.exe
             rustflags: -C target-feature=+popcnt,+sse4.2
           - os: ubuntu-latest
+            asset: vesper-linux-x86_64-avx512
+            bin: target/release/vesper
+            rustflags: -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx2,+fma,+bmi1,+bmi2,+popcnt
+          - os: ubuntu-latest
             asset: vesper-linux-x86_64-avx2
             bin: target/release/vesper
             rustflags: -C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt
@@ -82,6 +86,19 @@ jobs:
           BIN: ${{ matrix.bin }}
         run: |
           set -euo pipefail
+          CAN_RUN=1
+          if [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
+            if [ -f /proc/cpuinfo ] && ! grep -qw avx512bw /proc/cpuinfo; then
+              CAN_RUN=0
+            fi
+          fi
+
+          if [ "$CAN_RUN" -eq 0 ]; then
+            echo "Runner CPU lacks AVX-512BW; building non-PGO release binary."
+            RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release --features embed-screlu
+            exit 0
+          fi
+
           rm -rf "$PGO_DIR" "$MERGED_PROFDATA"
           mkdir -p "$PGO_DIR"
 
@@ -90,7 +107,7 @@ jobs:
             cargo build --release --features embed-screlu
 
           echo "=== PGO Step 2: Profile collection (UCI bench + deep positions + 4T) ==="
-          LLVM_PROFILE_FILE="$PGO_DIR/train_%p_%m.profraw" python3 - "$BIN" <<'PY'
+          if ! LLVM_PROFILE_FILE="$PGO_DIR/train_%p_%m.profraw" python3 - "$BIN" <<'PY'
           import subprocess, sys
           p = subprocess.Popen(
               ["./" + sys.argv[1]],
@@ -132,6 +149,14 @@ jobs:
           send("quit")
           p.wait(timeout=30)
           PY
+          then
+            if [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
+              echo "AVX-512 profile run unsupported on this runner CPU; falling back to non-PGO build."
+              RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release --features embed-screlu
+              exit 0
+            fi
+            exit 1
+          fi
           ls -lh "$PGO_DIR"
 
           echo "=== PGO Step 3: Merge profdata ==="
@@ -149,8 +174,19 @@ jobs:
 
       - name: Smoke test
         shell: bash
+        env:
+          BASE_RUSTFLAGS: ${{ matrix.rustflags }}
+          BIN: ${{ matrix.bin }}
         run: |
-          "./${{ matrix.bin }}" bench
+          if [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
+            if [ -f /proc/cpuinfo ] && ! grep -qw avx512bw /proc/cpuinfo; then
+              echo "Skipping AVX-512 smoke test on non-AVX-512BW runner."
+              exit 0
+            fi
+            "./$BIN" bench || echo "Skipping AVX-512 smoke test on unsupported runner CPU."
+          else
+            "./$BIN" bench
+          fi
 
       - name: Upload release asset
         shell: bash

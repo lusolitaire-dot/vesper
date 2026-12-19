@@ -4,7 +4,7 @@
 
 <h1 align="center">Vesper</h1>
 
-**Vesper** is a from-scratch, aggressively styled **Rust chess engine** with its own Bullet-trained **SCReLU NNUE**, tuned for high throughput on Apple Silicon (**3.35× faster than Stockfish 19** at 1T on M1) and near-parity branching efficiency (**`1.0008×` SF19** asymptotic `d6→d14` per-ply EBF).
+**Vesper** is a from-scratch, aggressively styled **Rust chess engine** with its own Bullet-trained **SCReLU NNUE** (64-byte-aligned, fused single-pass **NEON / AVX-512BW / AVX2 / SSE2** kernels), tuned for high throughput (**3.35× faster than Stockfish 19** on Apple M1; **1.19× faster than SF19** on Xeon Platinum 8573C with AVX-512+PGO) and near-parity branching efficiency (**`1.0008×` SF19** asymptotic `d6→d14` per-ply EBF).
 
 - **Authors:** lusolitaire-dot & Antigravity
 - **License:** GPL-3.0-only
@@ -16,12 +16,28 @@
 
 All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 
-### Speed — Kiwipete `go movetime 1000`
+### Speed — Kiwipete (`Hash 64 MB`)
+
+**Apple M1** (4P+4E, `go movetime 1000`):
 | Engine | 1T Depth | 1T NPS | 4T Depth | 4T NPS |
 |---|---:|---:|---:|---:|
 | **Vesper 1.0 (`v2-200`, 15 MB)** | `d19` | **`1,178,797`** *(3.35×)* | `d19` | **`4,347,404`** *(3.04×)* |
 | Vesper search + SF15 net (47 MB) | `d20` | `1,013,841` *(2.88×)* | `d20` | `3,575,324` *(2.50×)* |
 | Stockfish 19 | `d18` | `351,538` | `d19` | `1,430,441` |
+
+**Intel Xeon Platinum 8573C** (4 vCPU, AVX-512+VNNI, `go movetime 3000`, GitHub Actions):
+| Engine | 1T Depth | 1T NPS | 4T Depth | 4T NPS |
+|---|---:|---:|---:|---:|
+| **Vesper (`v2-200`, AVX-512+PGO)** | `d20` | **`942,235`** *(1.19×)* | `d24` | **`2,374,840`** *(1.12×)* |
+| Vesper (`v2-200`, AVX2+PGO) | `d20` | `896,012` *(1.13×)* | `d24` | `2,197,834` *(1.04×)* |
+| Vesper (`v2-200`, SSE2) | `d20` | `772,424` *(0.98×)* | `d21` | `1,987,699` *(0.94×)* |
+| Stockfish 19 (`universal`) | `d23` | `789,552` | `d22` | `2,113,911` |
+
+**AMD EPYC 9V74** (4 vCPU, Zen 4, `go movetime 3000`, pre-fusion run):
+| Engine | 1T Depth | 1T NPS | 4T Depth | 4T NPS |
+|---|---:|---:|---:|---:|
+| **Vesper (`v2-200`, AVX2+PGO)** | `d20` | **`1,058,125`** *(1.06×)* | `d25` | **`2,857,393`** *(0.98×)* |
+| Stockfish 19 (`universal`) | `d24` | `997,741` | `d23` | `2,912,794` |
 
 ### Search Efficiency vs Stockfish 19 (1T, Hash 64)
 - **Asymptotic `d6→d14` per-ply EBF (30 positions):** Vesper **`1.5803`** vs SF19 `1.5790` (**`1.0008×`**)
@@ -89,9 +105,10 @@ VESPER_NET=/path/to/vesper-v2-1024x10hm.bin \
 tools/build_pgo.sh embed-screlu
 ```
 
-### Run Tests
+### Run Tests & Bench
 ```bash
 cargo test --release
+./target/release/vesper bench
 ```
 
 ### Key UCI Options
