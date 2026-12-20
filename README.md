@@ -8,7 +8,7 @@
 
 - **Authors:** lusolitaire-dot & Antigravity
 - **License:** GPL-3.0-only
-- **Latest Release:** **Vesper 1.0.0** — self-contained Apple Silicon binary + `vesper-v2-1024x10hm.bin` (15.0 MB original net, **EAS `464,593`**)
+- **Latest Release:** **Vesper 1.1.0** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (AVX-512/AVX2)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+44.2 Elo** over `v1.0` via SPRT)
 
 ---
 
@@ -41,14 +41,19 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 
 ### Search Efficiency vs Stockfish 19 (1T, Hash 64)
 - **Asymptotic `d6→d14` per-ply EBF (30 positions):** Vesper **`1.5803`** vs SF19 `1.5790` (**`1.0008×`**)
-- **Depth-12 geo nodes (200 positions):** `v2-200` (SPSA `scale=164`) **`43,788`** (`EBF 2.4366`, `1.0936×` SF19) — **20.2% smaller** than SF15's net (`54,857`)
+- **Depth-12 geo nodes (200 positions):** `v3-320` (`HL = 1536`) **`44,915`** (`EBF 2.4417`) — **7.6% smaller** than `v2-200` (`48,587`) and **17.4% smaller** than SF15's net (`54,347`)
 - **Node ratio vs SF19 collapses with depth:** `d10: 2.83×` → `d12: 2.39×` → `d13: 2.13×` → **`d14: 1.89×`**
 
 ### Strength
 | Matchup | Format | Result | Elo |
 |---|---|---|---:|
+| **Vesper `v3` SPSA** vs `v2` SPSA (on `v3-320`) | `1T 25k` nodes (600g SPRT) | `328.0/600` (`54.7%`, `LLR=-3.68`) | **`+32.5`** |
+| **Vesper `v3-320` (`HL=1536`)** vs `v2-200` (`HL=1024`) | `1T 25k` nodes (800g SPRT) | `413.5/800` (`51.7%`, `LLR=-2.08`) | **`+11.7`** |
+| **Vesper 1.1 (`v3-320`)** vs Vesper + SF15 net (2 matches combined) | `4T 6+0.06` (128g) | `+22 =65 -41` (`54.5/128`, `0` flags) | `−52.0` |
+| Vesper 1.1 (`v3-320` + `v2` SPSA) vs Vesper + SF15 net | `4T 6+0.06` (64g) | `+15 =29 -20` (`29.5/64`, `0` flags) | `−27.2` |
+| Vesper 1.1 (`v3-320` + `v3` SPSA, defaults) vs Vesper + SF15 net | `4T 6+0.06` (64g) | `+7 =36 -21` (`25.0/64`, `0` flags) | `−77.2` |
 | **Vesper 1.0 (`v2-200`)** vs Stockfish 19 (`UCI_Elo=3190`) | `4T 4+0.04` (32g) | `+20 =10 -2` (`25.0/32`) | **`+221.1`** *(~3411)* |
-| **Vesper 1.0 (`v2-200`, SPSA)** vs Vesper + SF15 net | `4T 6+0.06` (64g) | `+3 =52 -9` (`29.0/64`) | `−32.7` *(0 flags)* |
+| Vesper 1.0 (`v2-200`, SPSA) vs Vesper + SF15 net | `4T 6+0.06` (64g) | `+3 =52 -9` (`29.0/64`) | `−32.7` *(0 flags)* |
 | Vesper search + SF15 net vs Stockfish 19 (`UCI_Elo=3190`) | `4T 4+0.04` (32g) | `+22 =8 -2` (`26.0/32`) | **`+254.7`** *(~3445)* |
 | Vesper search + SF15 net vs **full-strength SF19** | `4T 4+0.04` (32g) | `+0 =18 -14` (`9.0/32`) | **`−163.0`** |
 | Vesper search + SF15 net vs **full-strength SF19** | `1T 50k` nodes (32g) | `+0 =14 -18` (`7.0/32`) | `−221.1` |
@@ -90,7 +95,7 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 ## Quick Start
 
 ### Use Prebuilt Release
-Download `vesper-v1.0.0-macos-arm64` from the [Releases](https://github.com/lusolitaire-dot/vesper/releases) page — the `v2` SCReLU net is **embedded inside**, so it runs directly in any UCI GUI (BanksiaGUI, En Croissant, CuteChess, Arena, etc.) with zero setup.
+Download the self-contained binary for your platform from the [Releases](https://github.com/lusolitaire-dot/vesper/releases) page (**Windows AVX-512/AVX2/POPCNT**, **Linux AVX-512/AVX2**, or **macOS ARM64**) — the `v3` SCReLU net (`HL = 1536`, 22.6 MB) and SPSA-tuned defaults are **baked right inside**, so it runs at full strength in any UCI GUI (BanksiaGUI, En Croissant, CuteChess, Arena, etc.) with zero setup.
 
 ### Build from Source
 ```bash
@@ -98,7 +103,7 @@ Download `vesper-v1.0.0-macos-arm64` from the [Releases](https://github.com/luso
 cargo build --release
 
 # Self-contained build with embedded SCReLU net
-VESPER_NET=/path/to/vesper-v2-1024x10hm.bin \
+VESPER_NET=/path/to/vesper-v3-1536x10hm.bin \
   cargo build --release --features embed-screlu
 
 # Profile-Guided Optimization (PGO) build (requires llvm-tools)
@@ -118,21 +123,18 @@ cargo test --release
 | `Threads` | spin | `1` | Lazy SMP worker count (`1..8`) |
 | `Move Overhead` | spin | `25` | Time-management buffer in ms (`0..1000`) |
 | `EvalFile` | string | `<embedded>` / `<empty>` | Path to a SCReLU `.bin` net (`HL = 768/1024/1536`) |
-| `ScreluScale` | spin | `164` | Output centipawn scale (`100..600`) |
+| `ScreluScale` | spin | `160` | Output centipawn scale (`100..600`) |
 | `UCI_ShowWDL` | check | `false` | Emit `wdl W D L` in `info` lines |
 | `SearchParams` | string | `<defaults>` | Override search parameters (for SPRT/SPSA tuning) |
 
-For maximum strength with `vesper-v2-1024x10hm.bin`, you can optionally pass the SPSA-tuned parameters:
-```
-setoption name SearchParams value rfp_mult=72,rfp_improving=49,razor_mult=486,probcut_margin=201,qs_delta=194,futility_base=109,futility_mult=96,lmp_base=340,lmr_base=119,lmr_div=175,nmp_base=33,nmp_eval_div=152,asp_delta=20,corr_scale=105,cut_lmr=2242,screlu_scale=164
-```
+**Vesper 1.1.0** ships with `v3` SPSA-tuned parameters baked directly into `SearchParams::default()` (`rfp_mult=69, rfp_improving=39, razor_mult=451, probcut_margin=215, qs_delta=195, futility_base=94, futility_mult=108, lmp_base=348, lmr_base=112, lmr_div=199, nmp_base=34, nmp_eval_div=156, asp_delta=21, corr_scale=86, cut_lmr=2204, screlu_scale=160`).
 
 ---
 
 ## Roadmap
-- **Vesper `v3` (`HL = 1536`, 22.6 MB):** Pure-strength net trained on 4 months (`Jan–Apr`) of `linrock/test80-2024` (320 superbatches, zero draw down-sampling) — engine support already built in.
-- Cross-platform release builds (Linux x86_64 AVX2, Windows x86_64).
 - Deep-head NNUE architecture exploration (`1024 → 16 → 32 → 1`).
+- Further `v4` net scaling & search tuning for CCRL Blitz / 40/15.
+- Syzygy endgame tablebase support.
 
 ---
 

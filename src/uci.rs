@@ -329,12 +329,12 @@ pub fn run() {
                     not(feature = "embed-patricia"),
                     not(feature = "eval-sf18")
                 ))]
-                println!("id name Vesper 1.0");
+                println!("id name Vesper 1.1");
                 println!("id author lusolitaire-dot & Antigravity");
                 println!("option name Hash type spin default 16 min 1 max 2048");
                 println!("option name Threads type spin default 1 min 1 max 8");
                 println!("option name Move Overhead type spin default 25 min 0 max 1000");
-                println!("option name ScreluScale type spin default 164 min 100 max 600");
+                println!("option name ScreluScale type spin default 160 min 100 max 600");
                 println!("option name UCI_ShowWDL type check default false");
                 println!("option name SearchParams type string default <defaults>");
                 #[cfg(any(feature = "embed-net", feature = "embed-screlu"))]

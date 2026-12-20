@@ -12,7 +12,7 @@ fn main() {
                 manifest_dir.join(pb)
             }
         }
-        _ => manifest_dir.join("tools/nets/tempest-screlu-1024x10hm-v2.bin"),
+        _ => manifest_dir.join("tools/nets/tempest-screlu-1536x10hm-v3.bin"),
     };
     println!("cargo:rustc-env=VESPER_EMBED_NET={}", net_path.display());
 }

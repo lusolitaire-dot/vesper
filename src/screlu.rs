@@ -21,7 +21,7 @@ pub const INPUT_SIZE: usize = 768 * INPUT_BUCKETS; // 7680
 pub const OUTPUT_BUCKETS: usize = 8;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
-pub const EVAL_SCALE: i32 = 164;
+pub const EVAL_SCALE: i32 = 160;
 pub static SCRELU_SCALE: AtomicI32 = AtomicI32::new(EVAL_SCALE);
 
 pub fn set_eval_scale(scale: i32) {
