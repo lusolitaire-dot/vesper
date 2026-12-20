@@ -15,4 +15,11 @@ fn main() {
         _ => manifest_dir.join("tools/nets/tempest-screlu-1536x10hm-v3.bin"),
     };
     println!("cargo:rustc-env=VESPER_EMBED_NET={}", net_path.display());
+
+    // Match Linux/macOS default 8 MB main-thread stack on Windows MSVC (default is 1 MB).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
 }
