@@ -8,7 +8,7 @@
 
 - **Authors:** lusolitaire-dot & Antigravity
 - **License:** GPL-3.0-only
-- **Latest Release:** **Vesper 1.1.0** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (AVX-512/AVX2)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+44.2 Elo** over `v1.0` via SPRT)
+- **Latest Release:** **Vesper 1.1.0** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (AVX-512/AVX2)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+44.2 Elo** over `v1.0` via SPRT). Linux ARM64 static musl builds are produced by the release workflow.
 
 ---
 
@@ -95,7 +95,7 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 ## Quick Start
 
 ### Use Prebuilt Release
-Download the self-contained binary for your platform from the [Releases](https://github.com/lusolitaire-dot/vesper/releases) page (**Windows AVX-512/AVX2/POPCNT**, **Linux AVX-512/AVX2**, or **macOS ARM64**) — the `v3` SCReLU net (`HL = 1536`, 22.6 MB) and SPSA-tuned defaults are **baked right inside**, so it runs at full strength in any UCI GUI (BanksiaGUI, En Croissant, CuteChess, Arena, etc.) with zero setup.
+Download the self-contained binary for your platform from the [Releases](https://github.com/lusolitaire-dot/vesper/releases) page (**Windows AVX-512/AVX2/POPCNT**, **Linux AVX-512/AVX2**, **Linux ARM64 static musl**, or **macOS ARM64**) — the `v3` SCReLU net (`HL = 1536`, 22.6 MB) and SPSA-tuned defaults are **baked right inside**, so it runs at full strength in any UCI GUI (BanksiaGUI, En Croissant, CuteChess, Arena, DroidFish, etc.) with zero setup. The Linux ARM64 asset is a statically linked `aarch64-unknown-linux-musl` PIE, so it also runs on Android.
 
 ### Build from Source
 ```bash
@@ -108,6 +108,12 @@ VESPER_NET=/path/to/vesper-v3-1536x10hm.bin \
 
 # Profile-Guided Optimization (PGO) build (requires llvm-tools)
 tools/build_pgo.sh embed-screlu
+
+# Linux ARM64 static musl binary (also runs on Android)
+rustup target add aarch64-unknown-linux-musl
+VESPER_NET=/path/to/vesper-v3-1536x10hm.bin \
+  RUSTFLAGS="-C relocation-model=pic -C linker-flavor=ld.lld -C linker=$PWD/tools/static-pie-lld.sh" \
+  cargo build --release --features embed-screlu --target aarch64-unknown-linux-musl
 ```
 
 ### Run Tests & Bench
