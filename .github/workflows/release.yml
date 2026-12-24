@@ -49,6 +49,14 @@ jobs:
             asset: vesper-macos-arm64
             bin: target/release/vesper
             rustflags: -C target-cpu=apple-m1
+          # Native ARM64 runner so this target can use the same PGO pipeline as
+          # the other release builds. musl + static PIE keeps the binary
+          # self-contained on Linux aarch64 and Android.
+          - os: ubuntu-24.04-arm
+            asset: vesper-linux-aarch64
+            bin: target/aarch64-unknown-linux-musl/release/vesper
+            target: aarch64-unknown-linux-musl
+            rustflags: -C relocation-model=pic
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +64,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+
+      - name: Install musl cross target
+        if: matrix.target
+        shell: bash
+        run: |
+          rustup target add "${{ matrix.target }}"
+          chmod +x tools/static-pie-lld.sh
 
       - uses: Swatinem/rust-cache@v2
 
@@ -84,8 +99,14 @@ jobs:
           PGO_DIR: ${{ github.workspace }}/pgo-data
           MERGED_PROFDATA: ${{ github.workspace }}/merged.profdata
           BIN: ${{ matrix.bin }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          CARGO_TARGET_ARGS=()
+          if [ -n "${TARGET:-}" ]; then
+            CARGO_TARGET_ARGS=(--target "$TARGET")
+            BASE_RUSTFLAGS="$BASE_RUSTFLAGS -C linker-flavor=ld.lld -C linker=${GITHUB_WORKSPACE}/tools/static-pie-lld.sh"
+          fi
           CAN_RUN=1
           if [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
             if [ -f /proc/cpuinfo ] && ! grep -qw avx512bw /proc/cpuinfo; then
@@ -95,7 +116,7 @@ jobs:
 
           if [ "$CAN_RUN" -eq 0 ]; then
             echo "Runner CPU lacks AVX-512BW; building non-PGO release binary."
-            RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release --features embed-screlu
+            RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release --features embed-screlu "${CARGO_TARGET_ARGS[@]}"
             exit 0
           fi
 
@@ -104,7 +125,7 @@ jobs:
 
           echo "=== PGO Step 1: Instrumented build ==="
           RUSTFLAGS="$BASE_RUSTFLAGS -C profile-generate=$PGO_DIR" \
-            cargo build --release --features embed-screlu
+            cargo build --release --features embed-screlu "${CARGO_TARGET_ARGS[@]}"
 
           echo "=== PGO Step 2: Profile collection (UCI bench + deep positions + 4T) ==="
           if ! LLVM_PROFILE_FILE="$PGO_DIR/train_%p_%m.profraw" python3 - "$BIN" <<'PY'
@@ -152,7 +173,7 @@ jobs:
           then
             if [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
               echo "AVX-512 profile run unsupported on this runner CPU; falling back to non-PGO build."
-              RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release --features embed-screlu
+              RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release --features embed-screlu "${CARGO_TARGET_ARGS[@]}"
               exit 0
             fi
             exit 1
@@ -170,7 +191,7 @@ jobs:
 
           echo "=== PGO Step 4: Optimized PGO rebuild ==="
           RUSTFLAGS="$BASE_RUSTFLAGS -C profile-use=$MERGED_PROFDATA -C llvm-args=-pgo-warn-missing-function=false" \
-            cargo build --release --features embed-screlu
+            cargo build --release --features embed-screlu "${CARGO_TARGET_ARGS[@]}"
 
       - name: Smoke test
         shell: bash

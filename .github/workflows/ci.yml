@@ -34,3 +34,10 @@ jobs:
             echo "Runner CPU lacks AVX-512BW; verifying compilation only."
             cargo test --release --no-run
           fi
+      - name: Cross-compile Linux aarch64 musl
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          chmod +x tools/static-pie-lld.sh
+          RUSTFLAGS="-C relocation-model=pic -C linker-flavor=ld.lld -C linker=tools/static-pie-lld.sh" \
+            cargo build --release --target aarch64-unknown-linux-musl
