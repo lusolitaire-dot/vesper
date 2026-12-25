@@ -69,17 +69,19 @@ struct MovePicker {
     in_check: bool,
     skip_quiets: bool,
     stage: u8,
-    good_caps: [std::mem::MaybeUninit<(i32, Move, bool)>; 96],
+    /// Shared capture buffer: good captures grow upward `0..good_n`,
+    /// bad captures grow downward `bad_lo..96` (max legal captures in chess <= 74).
+    caps: [std::mem::MaybeUninit<(i32, Move, bool)>; 96],
     good_n: usize,
     good_i: usize,
-    bad_caps: [std::mem::MaybeUninit<(i32, Move)>; 96],
-    bad_n: usize,
+    bad_lo: usize,
     bad_i: usize,
-    quiets: [std::mem::MaybeUninit<QuietEntry>; 256],
+    /// Quiet buffer (max legal moves in any chess position is 218).
+    quiets: [std::mem::MaybeUninit<QuietEntry>; 218],
     quiets_n: usize,
     quiets_i: usize,
     killer_idx: usize,
-    yielded_killers: [Move; 2],
+    yielded_killers: [Move; 3],
     yielded_killers_n: usize,
     threats: (Bitboard, Bitboard, Bitboard),
     threats_ready: bool,
@@ -144,17 +146,16 @@ impl MovePicker {
             skip_quiets: false,
             stage: 0,
             // SAFETY: MaybeUninit arrays need no initialisation.
-            good_caps: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            caps: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             good_n: 0,
             good_i: 0,
-            bad_caps: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            bad_n: 0,
-            bad_i: 0,
+            bad_lo: 96,
+            bad_i: 96,
             quiets: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             quiets_n: 0,
             quiets_i: 0,
             killer_idx: 0,
-            yielded_killers: [Move::NULL; 2],
+            yielded_killers: [Move::NULL; 3],
             yielded_killers_n: 0,
             threats: (0, 0, 0),
             threats_ready: false,
@@ -194,7 +195,7 @@ impl MovePicker {
 
     #[inline]
     fn pick_best_bad(
-        arr: &mut [std::mem::MaybeUninit<(i32, Move)>],
+        arr: &mut [std::mem::MaybeUninit<(i32, Move, bool)>],
         start: usize,
         end: usize,
     ) -> Move {
@@ -241,8 +242,7 @@ impl MovePicker {
         ply: usize,
         qml: &MoveList,
         checks: &[Bitboard; 6],
-        k0: Move,
-        k1: Move,
+        skip: &[Move],
         boost_killers: bool,
     ) {
         if qml.len == 0 {
@@ -281,7 +281,7 @@ impl MovePicker {
         let sk1 = searcher.killers[ply][1];
         for i in 0..qml.len {
             let m = qml.get(i);
-            if m == self.tt_move || m == self.excluded || m == k0 || m == k1 {
+            if m == self.tt_move || m == self.excluded || skip.contains(&m) {
                 continue;
             }
             if self.quiets_n >= self.quiets.len() {
@@ -382,19 +382,20 @@ impl MovePicker {
                     if is_tact {
                         let (sc, see_ok) = searcher.score_capture(pos, m);
                         if sc >= 1_000_000 {
-                            if self.good_n < self.good_caps.len() {
-                                self.good_caps[self.good_n].write((sc, m, !see_ok));
+                            if self.good_n < self.bad_lo {
+                                self.caps[self.good_n].write((sc, m, !see_ok));
                                 self.good_n += 1;
                             }
-                        } else if self.bad_n < self.bad_caps.len() {
-                            self.bad_caps[self.bad_n].write((sc, m));
-                            self.bad_n += 1;
+                        } else if self.bad_lo > self.good_n {
+                            self.bad_lo -= 1;
+                            self.caps[self.bad_lo].write((sc, m, true));
                         }
                     } else {
                         qml.push(m);
                     }
                 }
-                self.score_quiet_list(searcher, pos, ply, &qml, checks, Move::NULL, Move::NULL, true);
+                self.bad_i = self.bad_lo;
+                self.score_quiet_list(searcher, pos, ply, &qml, checks, &[], true);
             } else {
                 let mut cap_ml = MoveList::new();
                 pos.generate_captures(&mut cap_ml);
@@ -405,21 +406,22 @@ impl MovePicker {
                     }
                     let (sc, see_ok) = searcher.score_capture(pos, m);
                     if sc >= 1_000_000 {
-                        if self.good_n < self.good_caps.len() {
-                            self.good_caps[self.good_n].write((sc, m, !see_ok));
+                        if self.good_n < self.bad_lo {
+                            self.caps[self.good_n].write((sc, m, !see_ok));
                             self.good_n += 1;
                         }
-                    } else if self.bad_n < self.bad_caps.len() {
-                        self.bad_caps[self.bad_n].write((sc, m));
-                        self.bad_n += 1;
+                    } else if self.bad_lo > self.good_n {
+                        self.bad_lo -= 1;
+                        self.caps[self.bad_lo].write((sc, m, true));
                     }
                 }
+                self.bad_i = self.bad_lo;
             }
         }
 
         if self.stage == 2 {
             if self.good_i < self.good_n {
-                let (mv, bad_cap) = Self::pick_best_good(&mut self.good_caps, self.good_i, self.good_n);
+                let (mv, bad_cap) = Self::pick_best_good(&mut self.caps, self.good_i, self.good_n);
                 self.good_i += 1;
                 return Some(PickedMove {
                     mv,
@@ -437,13 +439,25 @@ impl MovePicker {
             if self.skip_quiets {
                 self.stage = 6;
             } else {
-                while self.killer_idx < 2 {
-                    let km = searcher.killers[ply][self.killer_idx];
+                let max_k = if searcher.params.countermove != 0 { 3 } else { 2 };
+                while self.killer_idx < max_k {
+                    let km = if self.killer_idx < 2 {
+                        searcher.killers[ply][self.killer_idx]
+                    } else if ply >= 1 {
+                        let (pp, pt) = searcher.move_stack[ply - 1];
+                        if pp < 6 {
+                            searcher.countermoves[pos.stm.idx()][pp][pt]
+                        } else {
+                            Move::NULL
+                        }
+                    } else {
+                        Move::NULL
+                    };
                     self.killer_idx += 1;
                     if km == Move::NULL
                         || km == self.tt_move
                         || km == self.excluded
-                        || (self.yielded_killers_n > 0 && km == self.yielded_killers[0])
+                        || self.yielded_killers[..self.yielded_killers_n].contains(&km)
                         || km.is_ep()
                         || km.is_promo()
                         || pos.board[km.to() as usize] != EMPTY
@@ -474,9 +488,9 @@ impl MovePicker {
                 self.stage = 5;
                 let mut qml = MoveList::new();
                 pos.generate_quiets(&mut qml);
-                let k0 = if self.yielded_killers_n > 0 { self.yielded_killers[0] } else { Move::NULL };
-                let k1 = if self.yielded_killers_n > 1 { self.yielded_killers[1] } else { Move::NULL };
-                self.score_quiet_list(searcher, pos, ply, &qml, checks, k0, k1, false);
+                let skip = self.yielded_killers;
+                let skip_n = self.yielded_killers_n;
+                self.score_quiet_list(searcher, pos, ply, &qml, checks, &skip[..skip_n], false);
             }
         }
 
@@ -497,8 +511,8 @@ impl MovePicker {
         }
 
         if self.stage == 6 {
-            if self.bad_i < self.bad_n {
-                let mv = Self::pick_best_bad(&mut self.bad_caps, self.bad_i, self.bad_n);
+            if self.bad_i < 96 {
+                let mv = Self::pick_best_bad(&mut self.caps, self.bad_i, 96);
                 self.bad_i += 1;
                 return Some(PickedMove {
                     mv,
@@ -584,6 +598,8 @@ pub struct Limits {
     pub depth: Option<u32>,
     pub nodes: Option<u64>,
     pub movetime: Option<u64>,
+    pub mate: Option<u32>,
+    pub searchmoves: Vec<Move>,
     pub wtime: Option<i64>,
     pub btime: Option<i64>,
     pub winc: Option<i64>,
@@ -644,6 +660,9 @@ pub struct SearchParams {
     pub lin_cap_see: i32,     // 1 = linear capture SEE pruning (-180*d - cap_h/16)
     pub opp_worsening: i32,   // 1 = opponent_worsening RFP + in-check eval_stack inheritance
     pub nmp_verify: i32,      // 1 = Stockfish NMP verification search at depth >= 12
+    pub countermove: i32,     // 1 = Stockfish countermove heuristic in MovePicker Stage 3
+    pub hindsight_lmr: i32,   // 1 = Stockfish 17 hindsight depth adjustment from parent reduction
+    pub corr_complexity: i32, // 1 = correction-history complexity modulation on RFP/futility/LMR
 }
 
 impl Default for SearchParams {
@@ -689,6 +708,9 @@ impl Default for SearchParams {
             lin_cap_see: 0,
             opp_worsening: 0,
             nmp_verify: 0,
+            countermove: 0,
+            hindsight_lmr: 0,
+            corr_complexity: 0,
         }
     }
 }
@@ -743,6 +765,9 @@ impl SearchParams {
                 "lin_cap_see" => self.lin_cap_see = v,
                 "opp_worsening" => self.opp_worsening = v,
                 "nmp_verify" => self.nmp_verify = v,
+                "countermove" => self.countermove = v,
+                "hindsight_lmr" => self.hindsight_lmr = v,
+                "corr_complexity" => self.corr_complexity = v,
                 "screlu_scale" => crate::screlu::set_eval_scale(v),
                 other => return Err(format!("unknown search param '{other}'")),
             }
@@ -752,7 +777,7 @@ impl SearchParams {
 
     pub fn to_kv_string(&self) -> String {
         format!(
-            "rfp_mult={},rfp_improving={},razor_mult={},probcut_margin={},qs_delta={},futility_base={},futility_mult={},lmp_base={},lmr_base={},lmr_div={},nmp_base={},asp_delta={},pol_scale={},corr_scale={},nmp_div={},nmp_eval_div={},lmr_min_depth={},lmr_floor={},check_ext={},lmr_prune={},cut_lmr={},iir_cut={},cap_malus={},tt_eval={},rfp_avg={},singular_bound={},sing_cap={},probcut_sf={},qs_queen={},premake_prune={},tm_v2={},cap_lmr_hist={},hist_futility={},hist_v2={},qs_evasion_v2={},skip_quiets_lmp={},asp_v2={},lin_cap_see={},opp_worsening={},nmp_verify={}",
+            "rfp_mult={},rfp_improving={},razor_mult={},probcut_margin={},qs_delta={},futility_base={},futility_mult={},lmp_base={},lmr_base={},lmr_div={},nmp_base={},asp_delta={},pol_scale={},corr_scale={},nmp_div={},nmp_eval_div={},lmr_min_depth={},lmr_floor={},check_ext={},lmr_prune={},cut_lmr={},iir_cut={},cap_malus={},tt_eval={},rfp_avg={},singular_bound={},sing_cap={},probcut_sf={},qs_queen={},premake_prune={},tm_v2={},cap_lmr_hist={},hist_futility={},hist_v2={},qs_evasion_v2={},skip_quiets_lmp={},asp_v2={},lin_cap_see={},opp_worsening={},nmp_verify={},countermove={},hindsight_lmr={},corr_complexity={}",
             self.rfp_mult,
             self.rfp_improving,
             self.razor_mult,
@@ -792,7 +817,10 @@ impl SearchParams {
             self.asp_v2,
             self.lin_cap_see,
             self.opp_worsening,
-            self.nmp_verify
+            self.nmp_verify,
+            self.countermove,
+            self.hindsight_lmr,
+            self.corr_complexity
         )
     }
 
@@ -846,6 +874,10 @@ pub struct Searcher {
     /// Opponent-move stack for continuation indexing: (piece, to) per ply.
     move_stack: [(usize, usize); MAX_PLY],
     eval_stack: [i32; MAX_PLY],
+    /// LMR reduction applied to reach each ply (for hindsight depth adjustment).
+    red_stack: [i32; MAX_PLY],
+    /// Countermove heuristic: `[color][prev_piece][prev_to] -> best quiet reply`.
+    countermoves: Box<[[[Move; 64]; 6]; 2]>,
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
 
@@ -857,6 +889,8 @@ pub struct Searcher {
     time_managed: bool,
     pondering: bool,
     node_limit: Option<u64>,
+    mate_limit: Option<u32>,
+    root_searchmoves: Vec<Move>,
     root_excluded: [Move; 64],
     root_excluded_len: usize,
     stopped: bool,
@@ -918,6 +952,8 @@ impl Searcher {
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
             move_stack: [(6, 0); MAX_PLY],
             eval_stack: [INF; MAX_PLY],
+            red_stack: [0; MAX_PLY],
+            countermoves: Box::new([[[Move::NULL; 64]; 6]; 2]),
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             nodes: 0,
@@ -928,6 +964,8 @@ impl Searcher {
             time_managed: false,
             pondering: false,
             node_limit: None,
+            mate_limit: None,
+            root_searchmoves: Vec::new(),
             root_excluded: [Move::NULL; 64],
             root_excluded_len: 0,
             stopped: false,
@@ -982,6 +1020,8 @@ impl Searcher {
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
             move_stack: [(6, 0); MAX_PLY],
             eval_stack: [INF; MAX_PLY],
+            red_stack: [0; MAX_PLY],
+            countermoves: Box::new([[[Move::NULL; 64]; 6]; 2]),
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             nodes: 0,
@@ -992,6 +1032,8 @@ impl Searcher {
             time_managed: false,
             pondering: false,
             node_limit: None,
+            mate_limit: None,
+            root_searchmoves: Vec::new(),
             root_excluded: [Move::NULL; 64],
             root_excluded_len: 0,
             stopped: false,
@@ -1024,7 +1066,7 @@ impl Searcher {
     }
 
     pub fn new_game(&mut self) {
-        self.tt.clear();
+        self.tt.clear_with_threads(self.threads);
         self.reset_tables();
         // Persistent SMP helpers keep their own learned tables; reset them
         // too or they leak across games (the UCI layer only sees `self`).
@@ -1046,6 +1088,7 @@ impl Searcher {
         self.nonpawn_corr = Box::new([[[0; CORR_SIZE]; 2]; 2]);
         self.cont_corr = Box::new([[[0; 64]; 6]; 2]);
         self.cont2_corr = Box::new([[[0; 64]; 6]; 2]);
+        self.countermoves = Box::new([[[Move::NULL; 64]; 6]; 2]);
         self.killers = [[Move::NULL; 2]; MAX_PLY];
         self.params.fill_lmr_table(&mut self.lmr_table);
         self.finny.clear();
@@ -1111,8 +1154,11 @@ impl Searcher {
         }
         self.decay_histories();
         self.move_stack = [(6, 0); MAX_PLY];
+        self.red_stack = [0; MAX_PLY];
         self.tt.new_generation();
         self.node_limit = limits.nodes;
+        self.mate_limit = limits.mate;
+        self.root_searchmoves = limits.searchmoves.clone();
         self.soft = None;
         self.hard = None;
         self.time_managed = false;
@@ -1359,6 +1405,12 @@ impl Searcher {
             self.killers[ply][0] = best_move;
         }
         let c = pos.stm.idx();
+        if self.params.countermove != 0 && ply >= 1 {
+            let (pp, pt) = self.move_stack[ply - 1];
+            if pp < 6 {
+                self.countermoves[c][pp][pt] = best_move;
+            }
+        }
         let (bonus, malus) = if self.params.hist_v2 != 0 {
             (
                 (160 * depth - 80).clamp(32, 2048),
@@ -1582,24 +1634,31 @@ impl Searcher {
         let (raw_eval, stand_pat) = if in_check {
             (EVAL_NONE as i32, -INF)
         } else {
-            let raw = if let Some(e) = tt_entry {
+            let pure_raw = if let Some(e) = tt_entry {
                 if e.eval != EVAL_NONE {
                     e.eval as i32
                 } else {
-                    let mut v = eval::evaluate_with_finny(pos, self.net.as_ref(), Some(&mut self.finny), Some(&mut self.screlu_finny));
-                    if pos.halfmove > 20 {
-                        v = v * (200 - pos.halfmove as i32) / 200;
-                    }
-                    v
+                    eval::evaluate_with_finny(
+                        pos,
+                        self.net.as_ref(),
+                        Some(&mut self.finny),
+                        Some(&mut self.screlu_finny),
+                    )
                 }
             } else {
-                let mut v = eval::evaluate_with_finny(pos, self.net.as_ref(), Some(&mut self.finny), Some(&mut self.screlu_finny));
-                if pos.halfmove > 20 {
-                    v = v * (200 - pos.halfmove as i32) / 200;
-                }
-                v
+                eval::evaluate_with_finny(
+                    pos,
+                    self.net.as_ref(),
+                    Some(&mut self.finny),
+                    Some(&mut self.screlu_finny),
+                )
             };
-            (raw, self.adjust_eval_qsearch(pos, raw))
+            let damped = if pos.halfmove > 20 {
+                pure_raw * (200 - pos.halfmove as i32) / 200
+            } else {
+                pure_raw
+            };
+            (pure_raw, self.adjust_eval_qsearch(pos, damped))
         };
 
         if !in_check {
@@ -1946,14 +2005,29 @@ impl Searcher {
 
         // Correction history: side-to-move pawn / split W+B non-pawn / 1+2-ply
         // continuation bias, plus 50-move draw dampening when halfmove > 20.
-        let (raw_eval, corrected_eval) = if in_check {
-            (EVAL_NONE as i32, INF)
+        // Note: materialize NNUE at internal non-check nodes even on TT hits so
+        // `nnue_stack[ply]` stays warm for all child moves (1-ply 2-row delta
+        // instead of forcing 15+ children to replay multi-ply chains).
+        let (tt_store_eval, raw_eval, corrected_eval) = if in_check {
+            (EVAL_NONE as i32, EVAL_NONE as i32, INF)
         } else {
-            let mut raw = eval::evaluate_with_finny(pos, self.net.as_ref(), Some(&mut self.finny), Some(&mut self.screlu_finny));
-            if pos.halfmove > 20 {
-                raw = raw * (200 - pos.halfmove as i32) / 200;
-            }
-            (raw, self.adjust_eval(pos, ply, raw))
+            let pure_raw = eval::evaluate_with_finny(
+                pos,
+                self.net.as_ref(),
+                Some(&mut self.finny),
+                Some(&mut self.screlu_finny),
+            );
+            let damped = if pos.halfmove > 20 {
+                pure_raw * (200 - pos.halfmove as i32) / 200
+            } else {
+                pure_raw
+            };
+            (pure_raw, damped, self.adjust_eval(pos, ply, damped))
+        };
+        let corr_delta = if !in_check && self.params.corr_complexity != 0 {
+            (corrected_eval - raw_eval).abs()
+        } else {
+            0
         };
         let mut static_eval = corrected_eval;
         if !in_check && self.params.tt_eval != 0 {
@@ -1977,6 +2051,22 @@ impl Searcher {
         } else {
             static_eval
         };
+        // Stockfish 17 hindsight depth adjustment from parent's LMR reduction.
+        if self.params.hindsight_lmr != 0
+            && !root
+            && !pv_node
+            && !in_check
+            && ply >= 1
+            && self.eval_stack[ply - 1] != INF
+        {
+            let eval_sum = static_eval + self.eval_stack[ply - 1];
+            let prev_r = self.red_stack[ply];
+            if prev_r >= 3 && eval_sum < 0 {
+                depth += 1;
+            } else if prev_r >= 1 && depth >= 2 && eval_sum > 200 {
+                depth -= 1;
+            }
+        }
         let improving = if in_check {
             false
         } else if ply >= 2 && self.eval_stack[ply - 2] != INF {
@@ -2061,7 +2151,8 @@ impl Searcher {
         if !pv_node && !in_check && depth <= 7 && beta.abs() < MATE_IN_MAX {
             let margin = p.rfp_mult * depth
                 - p.rfp_improving * (improving as i32)
-                - 20 * (opp_worsening as i32);
+                - 20 * (opp_worsening as i32)
+                + corr_delta / 2;
             if static_eval - margin >= beta {
                 return if p.rfp_avg != 0 {
                     (static_eval + beta) / 2
@@ -2153,7 +2244,7 @@ impl Searcher {
                                     key,
                                     cm,
                                     v,
-                                    raw_eval,
+                                    tt_store_eval,
                                     depth - 3,
                                     BOUND_LOWER,
                                     tt_pv,
@@ -2321,6 +2412,12 @@ impl Searcher {
             };
             let m = picked.mv;
             if root
+                && !self.root_searchmoves.is_empty()
+                && !self.root_searchmoves.contains(&m)
+            {
+                continue;
+            }
+            if root
                 && self.root_excluded_len > 0
                 && self.root_excluded[..self.root_excluded_len].contains(&m)
             {
@@ -2380,7 +2477,7 @@ impl Searcher {
                     }
                     if !prune_now && prune_depth <= 6 {
                         let hist_adj = if p.hist_futility != 0 { qh / 32 } else { 0 };
-                        if static_eval + p.futility_base + p.futility_mult * prune_depth + hist_adj <= alpha {
+                        if static_eval + p.futility_base + p.futility_mult * prune_depth + hist_adj + corr_delta / 2 <= alpha {
                             prune_now = true;
                         }
                     }
@@ -2436,6 +2533,7 @@ impl Searcher {
                 // First move: full window. Later root moves use PVS+LMR at all
                 // depths when NNUE is loaded (keep depths 1-3 full-window on
                 // HCE fallback so quiet mate-in-2 sacrifices aren't RFP-pruned).
+                self.red_stack[ply + 1] = 0;
                 score = -self.negamax(pos, -beta, -alpha, new_depth, ply + 1, Move::NULL, false, gives_check);
             } else {
                 // Fractional LMR (1024ths of a ply).  Base table from
@@ -2491,9 +2589,13 @@ impl Searcher {
                     if self.cutoff_cnt[ply + 1] > 3 {
                         r += 1024;
                     }
+                    if corr_delta > 40 {
+                        r -= 512;
+                    }
                     r = r.clamp(0, (new_depth - self.params.lmr_floor).max(0) * 1024);
                 }
                 let reduced_depth = (new_depth - r / 1024).max(0);
+                self.red_stack[ply + 1] = r / 1024;
                 score = -self.negamax(
                     pos,
                     -alpha - 1,
@@ -2508,6 +2610,7 @@ impl Searcher {
                     let do_deeper = score > best + 45 + 2 * new_depth;
                     let do_shallower = score < best + new_depth;
                     let re_depth = (new_depth + do_deeper as i32 - do_shallower as i32).max(1);
+                    self.red_stack[ply + 1] = 0;
                     score = -self.negamax(pos, -alpha - 1, -alpha, re_depth, ply + 1, Move::NULL, !cut_node, gives_check);
                     if self.params.hist_v2 != 0 && is_quiet && score <= alpha && !self.stopped && ply >= 1 {
                         let (pp, pt) = self.move_stack[ply - 1];
@@ -2518,6 +2621,7 @@ impl Searcher {
                     }
                 }
                 if score > alpha && score < beta {
+                    self.red_stack[ply + 1] = 0;
                     score = -self.negamax(pos, -beta, -alpha, new_depth, ply + 1, Move::NULL, false, gives_check);
                 }
             }
@@ -2614,7 +2718,7 @@ impl Searcher {
                 key,
                 best_move,
                 stored_score,
-                if in_check { EVAL_NONE as i32 } else { raw_eval },
+                tt_store_eval,
                 depth,
                 bound,
                 tt_pv,
@@ -2907,6 +3011,8 @@ impl Searcher {
             h.min_nmp_ply = 0;
             h.killers = [[Move::NULL; 2]; MAX_PLY];
             h.move_stack = [(6, 0); MAX_PLY];
+            h.red_stack = [0; MAX_PLY];
+            h.root_searchmoves = self.root_searchmoves.clone();
             for i in 0..MAX_PLY {
                 h.pv_len[i] = i;
             }
@@ -3060,7 +3166,11 @@ impl Searcher {
             }
             let mut count = 0usize;
             for i in 0..ml.len {
-                if pos.is_legal_fast(ml.get(i), pinned, ic) {
+                let m = ml.get(i);
+                if !self.root_searchmoves.is_empty() && !self.root_searchmoves.contains(&m) {
+                    continue;
+                }
+                if pos.is_legal_fast(m, pinned, ic) {
                     count += 1;
                 }
             }
@@ -3172,6 +3282,14 @@ impl Searcher {
             if !self.pondering {
                 if single_legal && depth >= 4 {
                     break;
+                }
+                if let Some(mate_moves) = self.mate_limit {
+                    if score >= MATE_IN_MAX {
+                        let moves_to_mate = ((MATE - score + 1) / 2) as u32;
+                        if moves_to_mate <= mate_moves {
+                            break;
+                        }
+                    }
                 }
                 if mpv_k <= 1 && score.abs() >= MATE_IN_MAX && (MATE - score.abs()) <= depth as i32 + 2 {
                     break;

@@ -158,3 +158,34 @@ fn chess960_search_smoke() {
     assert_ne!(mv, tempest::types::Move::NULL);
     assert!(score.abs() < 400, "unexpected 960 startpos score {score}");
 }
+
+#[test]
+fn searchmoves_and_mate_limit() {
+    // Restrict startpos search strictly to `a2a3` and `h2h3`: bestmove MUST be one of them.
+    let mut pos = Position::startpos();
+    let a3 = pos.parse_uci_move("a2a3").unwrap();
+    let h3 = pos.parse_uci_move("h2h3").unwrap();
+    let mut s = Searcher::new(16);
+    let (mv, _) = s.search(
+        &mut pos,
+        Limits {
+            depth: Some(5),
+            searchmoves: vec![a3, h3],
+            ..Default::default()
+        },
+    );
+    assert!(mv == a3 || mv == h3, "expected a2a3 or h2h3, got {}", mv.to_uci());
+
+    // `go mate 2` stops immediately once mate-in-2 is found.
+    let mut mpos = Position::from_fen("2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1");
+    let (mmv, msc) = s.search(
+        &mut mpos,
+        Limits {
+            mate: Some(2),
+            depth: Some(20),
+            ..Default::default()
+        },
+    );
+    assert_eq!(mmv.to_uci(), "g3g6");
+    assert!(msc >= MATE_IN_MAX - 4, "expected mate-in-2 score, got {msc}");
+}

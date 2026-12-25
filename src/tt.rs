@@ -77,26 +77,33 @@ pub struct Bucket {
 
 pub struct TT {
     buckets: Vec<Bucket>,
-    mask: usize,
     gen: AtomicU8,
 }
 
 impl TT {
     pub fn new(mb: usize) -> TT {
-        let bytes = mb.max(1) * 1024 * 1024;
-        let count = (bytes / std::mem::size_of::<Bucket>()).max(1).next_power_of_two();
+        let bytes = mb.max(1).saturating_mul(1024 * 1024);
+        let count = (bytes / std::mem::size_of::<Bucket>()).max(1);
         let mut buckets = Vec::with_capacity(count);
         buckets.resize_with(count, Bucket::default);
         TT {
             buckets,
-            mask: count - 1,
             gen: AtomicU8::new(0),
         }
     }
 
+    /// Number of 64-byte buckets allocated (exact MB sizing via Lemire fast-range).
     #[inline]
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// Lemire's 128-bit multiply-high fast-range map: exact uniform index into
+    /// `[0, buckets.len())` in a single `umulh`/`mul` instruction with no division
+    /// and no power-of-two memory rounding.
+    #[inline(always)]
     fn index(&self, key: u64) -> usize {
-        (key as usize) & self.mask
+        (((key as u128) * (self.buckets.len() as u128)) >> 64) as usize
     }
 
     #[inline]
@@ -115,7 +122,9 @@ impl TT {
 
     #[inline]
     pub fn probe(&self, key: u64) -> Option<Entry> {
-        let bucket = &self.buckets[self.index(key)];
+        let idx = self.index(key);
+        // SAFETY: Lemire multiply-high guarantees `idx < self.buckets.len()`.
+        let bucket = unsafe { self.buckets.get_unchecked(idx) };
         for e in bucket.entries.iter() {
             let d = e.data.load(Ordering::Relaxed);
             if d != 0 && (e.key_xor.load(Ordering::Relaxed) ^ d) == key {
@@ -168,7 +177,8 @@ impl TT {
         qsearch_only: bool,
     ) {
         let idx = self.index(key);
-        let bucket = &self.buckets[idx];
+        // SAFETY: Lemire multiply-high guarantees `idx < self.buckets.len()`.
+        let bucket = unsafe { self.buckets.get_unchecked(idx) };
         let cur_gen = self.gen.load(Ordering::Relaxed) & 0x1F;
 
         let mut replace = 0;
@@ -264,12 +274,35 @@ impl TT {
     }
 
     pub fn clear(&self) {
-        for b in self.buckets.iter() {
-            for e in b.entries.iter() {
-                e.data.store(0, Ordering::Relaxed);
-                e.key_xor.store(0, Ordering::Relaxed);
+        self.clear_with_threads(1);
+    }
+
+    /// Clear the table using up to `threads` workers for large tables (>= 64 MB).
+    pub fn clear_with_threads(&self, threads: usize) {
+        let n = self.buckets.len();
+        let workers = threads.clamp(1, 64);
+        if workers <= 1 || n < 1_048_576 {
+            for b in self.buckets.iter() {
+                for e in b.entries.iter() {
+                    e.data.store(0, Ordering::Relaxed);
+                    e.key_xor.store(0, Ordering::Relaxed);
+                }
             }
+            return;
         }
+        let chunk = (n + workers - 1) / workers;
+        std::thread::scope(|s| {
+            for slice in self.buckets.chunks(chunk) {
+                s.spawn(move || {
+                    for b in slice.iter() {
+                        for e in b.entries.iter() {
+                            e.data.store(0, Ordering::Relaxed);
+                            e.key_xor.store(0, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     pub fn hashfull(&self) -> usize {
@@ -315,18 +348,29 @@ mod tests {
     #[test]
     fn qsearch_never_evicts_deep_entries() {
         let tt = TT::new(1);
-        // Four distinct keys mapping to bucket 0
-        let stride = (tt.mask + 1) as u64;
-        for i in 0..4u64 {
-            let k = i * stride + 7;
+        // Keys 1..=5 all map to bucket 0 under Lemire fast-range (`(k * 16384) >> 64 == 0`).
+        for k in 1..=4u64 {
+            assert_eq!(tt.index(k), 0);
             tt.store(k, Move::new(1, 18), 10, 10, 6, BOUND_EXACT, false);
         }
         // Try a qsearch store into the same full bucket
-        let qk = 4 * stride + 7;
+        let qk = 5u64;
+        assert_eq!(tt.index(qk), 0);
         tt.store_qsearch(qk, Move::new(2, 19), 5, 5, BOUND_LOWER);
         assert!(tt.probe(qk).is_none());
-        for i in 0..4u64 {
-            assert!(tt.probe(i * stride + 7).is_some());
+        for k in 1..=4u64 {
+            assert!(tt.probe(k).is_some());
         }
+    }
+
+    #[test]
+    fn exact_non_pow2_mb_sizing_and_clear() {
+        let tt = TT::new(3);
+        assert_eq!(tt.bucket_count(), 3 * 1024 * 1024 / std::mem::size_of::<Bucket>());
+        let k = 0xDEAD_BEEF_CAFE_BABEu64;
+        tt.store(k, Move::new(12, 28), 42, 35, 7, BOUND_EXACT, true);
+        assert_eq!(tt.probe(k).unwrap().score, 42);
+        tt.clear_with_threads(2);
+        assert!(tt.probe(k).is_none());
     }
 }

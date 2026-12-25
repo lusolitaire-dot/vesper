@@ -119,7 +119,7 @@ cargo test --release
 ### Key UCI Options
 | Option | Type | Default | Notes |
 |---|---|---:|---|
-| `Hash` | spin | `16` | Transposition table size in MB (`1..2048`) |
+| `Hash` | spin | `16` | Transposition table size in MB (`1..16384`, exact MB via Lemire fast-range) |
 | `Clear Hash` | button | — | Clear transposition table and search histories |
 | `Threads` | spin | `1` | Lazy SMP worker count (`1..64`) |
 | `MultiPV` | spin | `1` | Report top `N` principal variations (`1..64`) |

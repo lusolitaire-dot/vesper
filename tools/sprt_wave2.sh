@@ -23,6 +23,9 @@ TOGGLES=(
     "lin_cap_see=1"
     "opp_worsening=1"
     "nmp_verify=1"
+    "countermove=1"
+    "hindsight_lmr=1"
+    "corr_complexity=1"
 )
 
 SEED=20261230
