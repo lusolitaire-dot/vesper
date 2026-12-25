@@ -448,20 +448,8 @@ impl MovePicker {
             if self.skip_quiets {
                 self.stage = 6;
             } else {
-                let max_k = if searcher.params.countermove != 0 { 3 } else { 2 };
-                while self.killer_idx < max_k {
-                    let km = if self.killer_idx < 2 {
-                        searcher.killers[ply][self.killer_idx]
-                    } else if ply >= 1 {
-                        let (pp, pt) = searcher.move_stack[ply - 1];
-                        if pp < 6 {
-                            searcher.countermoves[pos.stm.idx()][pp][pt]
-                        } else {
-                            Move::NULL
-                        }
-                    } else {
-                        Move::NULL
-                    };
+                while self.killer_idx < 2 {
+                    let km = searcher.killers[ply][self.killer_idx];
                     self.killer_idx += 1;
                     if km == Move::NULL
                         || km == self.tt_move
@@ -663,18 +651,9 @@ pub struct SearchParams {
     pub cap_lmr_hist: i32,    // 1 = include capture_history in capture LMR
     pub hist_futility: i32,   // 1 = history-modulated quiet futility margin
     pub hist_v2: i32,         // 1 = Stockfish linear bonus / gentler malus + LMR fail-low malus
-    pub qs_evasion_v2: i32,   // 1 = qsearch cap_hist + quiet evasion ordering + bad-evasion pruning
-    pub skip_quiets_lmp: i32, // 1 = Stockfish skip_quiets once LMP fires
-    pub asp_v2: i32,          // 1 = score-scaled aspiration delta + fail-high depth reduction
-    pub lin_cap_see: i32,     // 1 = linear capture SEE pruning (-180*d - cap_h/16)
-    pub opp_worsening: i32,   // 1 = opponent_worsening RFP + in-check eval_stack inheritance
-    pub nmp_verify: i32,      // 1 = Stockfish NMP verification search at depth >= 12
-    pub countermove: i32,     // 1 = Stockfish countermove heuristic in MovePicker Stage 3
-    pub hindsight_lmr: i32,   // 1 = Stockfish 17 hindsight depth adjustment from parent reduction
-    pub corr_complexity: i32, // 1 = correction-history complexity modulation on RFP/futility/LMR
-    pub fail_low_bonus: i32,  // 1 = Stockfish 16/17 parent quiet bonus when child fails low
-    pub mate_threat: i32,     // 1 = NMP mate-threat detection disables LMP/futility & trims LMR
-    pub endgame_scale: i32,   // 1 = OCB + zero-pawn lone-minor endgame drawish scaling
+    pub skip_quiets_lmp: i32, // 1 = Stockfish skip_quiets once LMP fires (SPRT +11.5 Elo)
+    pub lin_cap_see: i32,     // 1 = linear capture SEE pruning (-180*d - cap_h/16, SPRT +7.2 Elo)
+    pub endgame_scale: i32,   // 1 = OCB + zero-pawn lone-minor endgame drawish scaling (SPRT +3.6 Elo)
 }
 
 impl Default for SearchParams {
@@ -714,18 +693,9 @@ impl Default for SearchParams {
             cap_lmr_hist: 1,
             hist_futility: 1,
             hist_v2: 1,
-            qs_evasion_v2: 0,
-            skip_quiets_lmp: 0,
-            asp_v2: 0,
-            lin_cap_see: 0,
-            opp_worsening: 0,
-            nmp_verify: 0,
-            countermove: 0,
-            hindsight_lmr: 0,
-            corr_complexity: 0,
-            fail_low_bonus: 0,
-            mate_threat: 0,
-            endgame_scale: 0,
+            skip_quiets_lmp: 1,
+            lin_cap_see: 1,
+            endgame_scale: 1,
         }
     }
 }
@@ -774,17 +744,8 @@ impl SearchParams {
                 "cap_lmr_hist" => self.cap_lmr_hist = v,
                 "hist_futility" => self.hist_futility = v,
                 "hist_v2" => self.hist_v2 = v,
-                "qs_evasion_v2" => self.qs_evasion_v2 = v,
                 "skip_quiets_lmp" => self.skip_quiets_lmp = v,
-                "asp_v2" => self.asp_v2 = v,
                 "lin_cap_see" => self.lin_cap_see = v,
-                "opp_worsening" => self.opp_worsening = v,
-                "nmp_verify" => self.nmp_verify = v,
-                "countermove" => self.countermove = v,
-                "hindsight_lmr" => self.hindsight_lmr = v,
-                "corr_complexity" => self.corr_complexity = v,
-                "fail_low_bonus" => self.fail_low_bonus = v,
-                "mate_threat" => self.mate_threat = v,
                 "endgame_scale" => self.endgame_scale = v,
                 "screlu_scale" => crate::screlu::set_eval_scale(v),
                 other => return Err(format!("unknown search param '{other}'")),
@@ -795,7 +756,7 @@ impl SearchParams {
 
     pub fn to_kv_string(&self) -> String {
         format!(
-            "rfp_mult={},rfp_improving={},razor_mult={},probcut_margin={},qs_delta={},futility_base={},futility_mult={},lmp_base={},lmr_base={},lmr_div={},nmp_base={},asp_delta={},pol_scale={},corr_scale={},nmp_div={},nmp_eval_div={},lmr_min_depth={},lmr_floor={},check_ext={},lmr_prune={},cut_lmr={},iir_cut={},cap_malus={},tt_eval={},rfp_avg={},singular_bound={},sing_cap={},probcut_sf={},qs_queen={},premake_prune={},tm_v2={},cap_lmr_hist={},hist_futility={},hist_v2={},qs_evasion_v2={},skip_quiets_lmp={},asp_v2={},lin_cap_see={},opp_worsening={},nmp_verify={},countermove={},hindsight_lmr={},corr_complexity={},fail_low_bonus={},mate_threat={},endgame_scale={}",
+            "rfp_mult={},rfp_improving={},razor_mult={},probcut_margin={},qs_delta={},futility_base={},futility_mult={},lmp_base={},lmr_base={},lmr_div={},nmp_base={},asp_delta={},pol_scale={},corr_scale={},nmp_div={},nmp_eval_div={},lmr_min_depth={},lmr_floor={},check_ext={},lmr_prune={},cut_lmr={},iir_cut={},cap_malus={},tt_eval={},rfp_avg={},singular_bound={},sing_cap={},probcut_sf={},qs_queen={},premake_prune={},tm_v2={},cap_lmr_hist={},hist_futility={},hist_v2={},skip_quiets_lmp={},lin_cap_see={},endgame_scale={}",
             self.rfp_mult,
             self.rfp_improving,
             self.razor_mult,
@@ -830,17 +791,8 @@ impl SearchParams {
             self.cap_lmr_hist,
             self.hist_futility,
             self.hist_v2,
-            self.qs_evasion_v2,
             self.skip_quiets_lmp,
-            self.asp_v2,
             self.lin_cap_see,
-            self.opp_worsening,
-            self.nmp_verify,
-            self.countermove,
-            self.hindsight_lmr,
-            self.corr_complexity,
-            self.fail_low_bonus,
-            self.mate_threat,
             self.endgame_scale
         )
     }
@@ -894,14 +846,7 @@ pub struct Searcher {
     cont2_corr: Box<[[[i16; 64]; 6]; 2]>,
     /// Opponent-move stack for continuation indexing: (piece, to) per ply.
     move_stack: [(usize, usize); MAX_PLY],
-    /// Precomputed threat-aware main-history index for the quiet move at each ply
-    /// (`usize::MAX` for non-quiet / null moves), used by fail-low parent quiet bonus.
-    quiet_hidx_stack: [usize; MAX_PLY],
     eval_stack: [i32; MAX_PLY],
-    /// LMR reduction applied to reach each ply (for hindsight depth adjustment).
-    red_stack: [i32; MAX_PLY],
-    /// Countermove heuristic: `[color][prev_piece][prev_to] -> best quiet reply`.
-    countermoves: Box<[[[Move; 64]; 6]; 2]>,
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
 
@@ -941,7 +886,6 @@ pub struct Searcher {
     cutoff_cnt: [u8; MAX_PLY],
 
     null_ply: usize,
-    min_nmp_ply: usize,
     prev_score: i32,
     finished_depth: i32,
     net: Option<eval::EvalCore>,
@@ -975,10 +919,7 @@ impl Searcher {
             cont_corr: Box::new([[[0; 64]; 6]; 2]),
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
             move_stack: [(6, 0); MAX_PLY],
-            quiet_hidx_stack: [usize::MAX; MAX_PLY],
             eval_stack: [INF; MAX_PLY],
-            red_stack: [0; MAX_PLY],
-            countermoves: Box::new([[[Move::NULL; 64]; 6]; 2]),
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             nodes: 0,
@@ -1007,7 +948,6 @@ impl Searcher {
             ext_used: [0; MAX_PLY],
             cutoff_cnt: [0; MAX_PLY],
             null_ply: 0,
-            min_nmp_ply: 0,
             prev_score: 0,
             finished_depth: 0,
             net: None,
@@ -1044,10 +984,7 @@ impl Searcher {
             cont_corr: Box::new([[[0; 64]; 6]; 2]),
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
             move_stack: [(6, 0); MAX_PLY],
-            quiet_hidx_stack: [usize::MAX; MAX_PLY],
             eval_stack: [INF; MAX_PLY],
-            red_stack: [0; MAX_PLY],
-            countermoves: Box::new([[[Move::NULL; 64]; 6]; 2]),
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             nodes: 0,
@@ -1076,7 +1013,6 @@ impl Searcher {
             ext_used: [0; MAX_PLY],
             cutoff_cnt: [0; MAX_PLY],
             null_ply: 0,
-            min_nmp_ply: 0,
             prev_score: 0,
             finished_depth: 0,
             net,
@@ -1114,7 +1050,6 @@ impl Searcher {
         self.nonpawn_corr = Box::new([[[0; CORR_SIZE]; 2]; 2]);
         self.cont_corr = Box::new([[[0; 64]; 6]; 2]);
         self.cont2_corr = Box::new([[[0; 64]; 6]; 2]);
-        self.countermoves = Box::new([[[Move::NULL; 64]; 6]; 2]);
         self.killers = [[Move::NULL; 2]; MAX_PLY];
         self.params.fill_lmr_table(&mut self.lmr_table);
         self.finny.clear();
@@ -1163,7 +1098,6 @@ impl Searcher {
         self.start = Instant::now();
         self.stopped = false;
         self.null_ply = 0;
-        self.min_nmp_ply = 0;
         self.prev_score = 0;
         self.finished_depth = 0;
         self.best_move = Move::NULL;
@@ -1180,8 +1114,6 @@ impl Searcher {
         }
         self.decay_histories();
         self.move_stack = [(6, 0); MAX_PLY];
-        self.quiet_hidx_stack = [usize::MAX; MAX_PLY];
-        self.red_stack = [0; MAX_PLY];
         self.tt.new_generation();
         self.node_limit = limits.nodes;
         self.mate_limit = limits.mate;
@@ -1432,12 +1364,6 @@ impl Searcher {
             self.killers[ply][0] = best_move;
         }
         let c = pos.stm.idx();
-        if self.params.countermove != 0 && ply >= 1 {
-            let (pp, pt) = self.move_stack[ply - 1];
-            if pp < 6 {
-                self.countermoves[c][pp][pt] = best_move;
-            }
-        }
         let (bonus, malus) = if self.params.hist_v2 != 0 {
             (
                 (160 * depth - 80).clamp(32, 2048),
@@ -1782,33 +1708,23 @@ impl Searcher {
         // SAFETY: An uninitialized `[MaybeUninit<i32>; 256]` is valid.
         let mut scores: [std::mem::MaybeUninit<i32>; 256] =
             unsafe { std::mem::MaybeUninit::uninit().assume_init() };
-        let qs_ev_v2 = self.params.qs_evasion_v2;
-        let qs_threats = if qs_ev_v2 != 0 && in_check {
-            pos.opponent_threats().2
-        } else {
-            0
-        };
         for i in 0..ml.len {
             let m = ml.get(i);
             let sc = if m == tt_move && tt_move != Move::NULL {
                 10_000_000
             } else if m.is_ep() {
                 7_000_000 + 100 * eval::MG_VALUE[PAWN] - eval::MG_VALUE[PAWN]
-                    + if qs_ev_v2 != 0 { self.capture_history(pos, m) / 16 } else { 0 }
             } else {
                 let pc = pos.board[m.to() as usize];
                 if pc == EMPTY {
                     if m.is_promo() {
                         8_000_000 + eval::MG_VALUE[m.promo_pt()]
-                    } else if qs_ev_v2 != 0 && in_check {
-                        1_000_000 + self.quiet_history_raw(pos, ply, m, qs_threats)
                     } else {
                         0
                     }
                 } else {
                     let attacker = piece_type(pos.board[m.from() as usize]);
                     7_000_000 + 100 * eval::MG_VALUE[piece_type(pc)] - eval::MG_VALUE[attacker]
-                        + if qs_ev_v2 != 0 { self.capture_history(pos, m) / 16 } else { 0 }
                 }
             };
             scores[i].write(sc);
@@ -1857,19 +1773,6 @@ impl Searcher {
             // matter when we are in check.
             if !in_check && !pos.see_ge(m, 0) {
                 continue;
-            }
-            if qs_ev_v2 >= 2 && in_check && !is_tactical && legal >= 3 && best > -MATE_IN_MAX && !pos.see_ge(m, -150) {
-                let (_, dc_cands, csq) = *leg_ctx.get_or_insert_with(|| {
-                    let us_occ = pos.occ[pos.stm.idx()];
-                    (
-                        pos.blockers_for_king(pos.stm) & us_occ,
-                        pos.blockers_for_king(pos.stm.flip()) & us_occ,
-                        pos.check_squares(),
-                    )
-                });
-                if !pos.gives_check_fast(m, &csq, dc_cands) {
-                    continue;
-                }
             }
 
             let (pinned, dc_cands, csq) = *leg_ctx.get_or_insert_with(|| {
@@ -2257,7 +2160,7 @@ impl Searcher {
         // Note: materialize NNUE at internal non-check nodes even on TT hits so
         // `nnue_stack[ply]` stays warm for all child moves (1-ply 2-row delta
         // instead of forcing 15+ children to replay multi-ply chains).
-        let (tt_store_eval, raw_eval, corrected_eval) = if in_check {
+        let (tt_store_eval, _raw_eval, corrected_eval) = if in_check {
             (EVAL_NONE as i32, EVAL_NONE as i32, INF)
         } else {
             let pure_raw = eval::evaluate_with_finny(
@@ -2275,11 +2178,6 @@ impl Searcher {
                 damped = damped * pos.endgame_scale_factor(damped) / 64;
             }
             (pure_raw, damped, self.adjust_eval(pos, ply, damped))
-        };
-        let corr_delta = if !in_check && self.params.corr_complexity != 0 {
-            (corrected_eval - raw_eval).abs()
-        } else {
-            -1
         };
         let mut static_eval = corrected_eval;
         if !in_check && self.params.tt_eval != 0 {
@@ -2299,22 +2197,6 @@ impl Searcher {
             }
         }
         self.eval_stack[ply] = static_eval;
-        // Stockfish 17 hindsight depth adjustment from parent's LMR reduction.
-        if self.params.hindsight_lmr != 0
-            && !root
-            && !pv_node
-            && !in_check
-            && ply >= 1
-            && self.eval_stack[ply - 1] != INF
-        {
-            let eval_sum = static_eval + self.eval_stack[ply - 1];
-            let prev_r = self.red_stack[ply];
-            if prev_r >= 4 && eval_sum < -80 {
-                depth += 1;
-            } else if prev_r >= 2 && depth >= 2 && eval_sum > 150 {
-                depth -= 1;
-            }
-        }
         let improving = if in_check {
             false
         } else if ply >= 2 && self.eval_stack[ply - 2] != INF {
@@ -2324,11 +2206,6 @@ impl Searcher {
         } else {
             true
         };
-        let opp_worsening = self.params.opp_worsening != 0
-            && !in_check
-            && ply >= 1
-            && self.eval_stack[ply - 1] != INF
-            && static_eval + self.eval_stack[ply - 1] > 0;
 
         // Internal iterative reduction: with no TT move to guide ordering, search
         // one ply shallower; the next iteration will have a hash move and reach
@@ -2397,19 +2274,7 @@ impl Searcher {
         // Reverse futility pruning (static null move pruning)
         let p = self.params;
         if !pv_node && !in_check && depth <= 7 && beta.abs() < MATE_IN_MAX {
-            let corr_rfp = if corr_delta < 0 {
-                0
-            } else if corr_delta > 60 {
-                (corr_delta - 30) / 2
-            } else if corr_delta < 12 {
-                -12
-            } else {
-                0
-            };
-            let margin = p.rfp_mult * depth
-                - p.rfp_improving * (improving as i32)
-                - 20 * (opp_worsening as i32)
-                + corr_rfp;
+            let margin = p.rfp_mult * depth - p.rfp_improving * (improving as i32);
             if static_eval - margin >= beta {
                 return if p.rfp_avg != 0 {
                     (static_eval + beta) / 2
@@ -2455,7 +2320,6 @@ impl Searcher {
         }
 
         // null move pruning
-        let mut mate_threat = false;
         if !pv_node
             && !in_check
             && depth >= 3
@@ -2463,7 +2327,6 @@ impl Searcher {
             && excluded == Move::NULL
             && static_eval >= beta
             && pos.has_non_pawn_material(pos.stm)
-            && (p.nmp_verify == 0 || ply >= self.min_nmp_ply)
         {
             let mut r = p.nmp_base / 10 + depth / p.nmp_div.max(1);
             if p.nmp_eval_div > 0 {
@@ -2471,9 +2334,7 @@ impl Searcher {
             }
             let saved_null = self.null_ply;
             let saved_ctx = self.move_stack[ply];
-            let saved_qhidx = self.quiet_hidx_stack[ply];
             self.move_stack[ply] = (6, 0);
-            self.quiet_hidx_stack[ply] = usize::MAX;
             pos.make_null_move();
             self.tt.prefetch(pos.zobrist);
             self.null_ply = ply + 1;
@@ -2481,30 +2342,11 @@ impl Searcher {
             self.null_ply = saved_null;
             pos.unmake_null_move();
             self.move_stack[ply] = saved_ctx;
-            self.quiet_hidx_stack[ply] = saved_qhidx;
             if self.stopped {
                 return 0;
             }
             if score >= beta {
-                let mut ret = if score >= MATE_IN_MAX { beta } else { score };
-                if p.nmp_verify != 0 && depth >= 12 && self.min_nmp_ply == 0 {
-                    // Stockfish-style zugzwang verification at high depth.
-                    let ver_d = (depth - 1 - r).max(1);
-                    self.min_nmp_ply = ply + (ver_d as usize) * 3 / 4;
-                    let v = self.negamax(pos, beta - 1, beta, ver_d, ply, Move::NULL, false, false);
-                    self.min_nmp_ply = 0;
-                    if self.stopped {
-                        return 0;
-                    }
-                    if v >= beta {
-                        ret = v.min(MATE_IN_MAX - 1);
-                        return ret;
-                    }
-                } else {
-                    return ret;
-                }
-            } else if p.mate_threat != 0 && score <= -MATE_IN_MAX {
-                mate_threat = true;
+                return if score >= MATE_IN_MAX { beta } else { score };
             }
         }
 
@@ -2589,22 +2431,21 @@ impl Searcher {
             // `!pos.gives_check_fast(...)` via precomputed bitboards so pruned
             // moves skip `make_move`, `nnue::record_move`, and `unmake_move`.
             let bad_cap = picked.bad_cap;
-            if !root && !pv_node && !in_check && !mate_threat && legal >= 1 && best > -MATE_IN_MAX {
+            if !root && !pv_node && !in_check && legal >= 1 && best > -MATE_IN_MAX {
                 let mut prune_now = false;
                 if is_quiet {
                     if depth <= 7 {
                         let lmp_limit = p.lmp_base / 100 + depth * depth / if improving { 1 } else { 2 };
                         if (if self.params.lmr_prune != 0 { next_mc } else { legal }) as i32 >= lmp_limit {
                             prune_now = true;
-                            if p.skip_quiets_lmp != 0 {
+                            if p.skip_quiets_lmp != 0 && self.net.is_some() {
                                 picker.skip_quiets = true;
                             }
                         }
                     }
                     if !prune_now && prune_depth <= 6 {
                         let hist_adj = if p.hist_futility != 0 { qh / 32 } else { 0 };
-                        let corr_fut = if corr_delta > 60 { (corr_delta - 30) / 2 } else { 0 };
-                        if static_eval + p.futility_base + p.futility_mult * prune_depth + hist_adj + corr_fut <= alpha {
+                        if static_eval + p.futility_base + p.futility_mult * prune_depth + hist_adj <= alpha {
                             prune_now = true;
                         }
                     }
@@ -2644,20 +2485,9 @@ impl Searcher {
                 continue;
             }
             let gives_check = pos.gives_check_fast(m, &check_sq, dc_cands);
-            let q_hidx = if self.params.fail_low_bonus != 0 && is_quiet {
-                hist_idx(
-                    pos.stm.idx(),
-                    m.from() as usize,
-                    m.to() as usize,
-                    picker.get_threats(pos).2,
-                )
-            } else {
-                usize::MAX
-            };
             pos.make_move(m);
             self.tt.prefetch(pos.zobrist);
             self.move_stack[ply] = (piece_before, m.to() as usize);
-            self.quiet_hidx_stack[ply] = q_hidx;
             move_count += 1;
             let saved_ext = self.ext_used[ply + 1];
             if m == tt_move && extension != 0 {
@@ -2671,7 +2501,6 @@ impl Searcher {
                 // First move: full window. Later root moves use PVS+LMR at all
                 // depths when NNUE is loaded (keep depths 1-3 full-window on
                 // HCE fallback so quiet mate-in-2 sacrifices aren't RFP-pruned).
-                self.red_stack[ply + 1] = 0;
                 score = -self.search_child(pos, -beta, -alpha, new_depth, ply + 1, false, gives_check);
             } else {
                 // Fractional LMR (1024ths of a ply).  Base table from
@@ -2727,16 +2556,9 @@ impl Searcher {
                     if self.cutoff_cnt[ply + 1] > 3 {
                         r += 1024;
                     }
-                    if corr_delta > 60 {
-                        r -= 512;
-                    }
-                    if mate_threat {
-                        r -= 1024;
-                    }
                     r = r.clamp(0, (new_depth - self.params.lmr_floor).max(0) * 1024);
                 }
                 let reduced_depth = (new_depth - r / 1024).max(0);
-                self.red_stack[ply + 1] = r / 1024;
                 score = -self.search_child(
                     pos,
                     -alpha - 1,
@@ -2750,7 +2572,6 @@ impl Searcher {
                     let do_deeper = score > best + 45 + 2 * new_depth;
                     let do_shallower = score < best + new_depth;
                     let re_depth = (new_depth + do_deeper as i32 - do_shallower as i32).max(1);
-                    self.red_stack[ply + 1] = 0;
                     score = -self.search_child(pos, -alpha - 1, -alpha, re_depth, ply + 1, !cut_node, gives_check);
                     if self.params.hist_v2 != 0 && is_quiet && score <= alpha && !self.stopped && ply >= 1 {
                         let (pp, pt) = self.move_stack[ply - 1];
@@ -2761,7 +2582,6 @@ impl Searcher {
                     }
                 }
                 if score > alpha && score < beta {
-                    self.red_stack[ply + 1] = 0;
                     score = -self.search_child(pos, -beta, -alpha, new_depth, ply + 1, false, gives_check);
                 }
             }
@@ -2865,29 +2685,6 @@ impl Searcher {
             );
         }
 
-        // Stockfish 16/17 fail-low parent quiet bonus: if every reply here
-        // failed low (`BOUND_UPPER`), the opponent's prior quiet move refuted us.
-        if self.params.fail_low_bonus != 0
-            && bound == BOUND_UPPER
-            && excluded == Move::NULL
-            && ply >= 1
-        {
-            let hidx = self.quiet_hidx_stack[ply - 1];
-            if hidx != usize::MAX {
-                let (pp, pt) = self.move_stack[ply - 1];
-                if pp < 6 {
-                    let bonus = (80 * depth).clamp(32, 1024);
-                    update_history_entry(&mut self.history[hidx], bonus);
-                    if ply >= 2 {
-                        let (gp, gt) = self.move_stack[ply - 2];
-                        if gp < 6 {
-                            update_history_entry(&mut self.cont_hist[gp][gt][pp][pt], bonus);
-                        }
-                    }
-                }
-            }
-        }
-
         // Learn correction: residual gravity update against `corrected_eval`
         // across all 5 orthogonal tables so they cooperate without overshooting.
         let quiet_best = best_move == Move::NULL
@@ -2931,12 +2728,7 @@ impl Searcher {
     }
 
     fn aspiration(&mut self, pos: &mut Position, depth: i32) -> i32 {
-        let mut delta = if self.params.asp_v2 != 0 {
-            let ps = self.prev_score.clamp(-4000, 4000);
-            self.params.asp_delta + (ps * ps) / 16384
-        } else {
-            self.params.asp_delta
-        };
+        let mut delta = self.params.asp_delta;
         let (mut alpha, mut beta) = if depth >= 4 {
             (self.prev_score - delta, self.prev_score + delta)
         } else {
@@ -2944,14 +2736,8 @@ impl Searcher {
         };
 
         let root_ic = pos.in_check(pos.stm);
-        let mut failed_high_cnt = 0i32;
         loop {
-            let search_d = if self.params.asp_v2 != 0 && depth >= 6 {
-                (depth - failed_high_cnt).max(1)
-            } else {
-                depth
-            };
-            let score = self.negamax(pos, alpha, beta, search_d, 0, Move::NULL, false, root_ic);
+            let score = self.negamax(pos, alpha, beta, depth, 0, Move::NULL, false, root_ic);
             if self.stopped {
                 return self.prev_score;
             }
@@ -2959,7 +2745,6 @@ impl Searcher {
                 beta = (alpha + beta) / 2;
                 alpha = (score - delta).max(-INF);
                 delta += delta / 3 + 5;
-                failed_high_cnt = 0;
                 if alpha <= -MATE_IN_MAX {
                     alpha = -INF;
                     beta = INF;
@@ -2967,11 +2752,6 @@ impl Searcher {
             } else if score >= beta {
                 beta = (score + delta).min(INF);
                 delta += delta / 3 + 5;
-                if self.params.asp_v2 != 0 && score.abs() < 1000 {
-                    failed_high_cnt = (failed_high_cnt + 1).min(1);
-                } else {
-                    failed_high_cnt = 0;
-                }
                 if beta >= MATE_IN_MAX {
                     alpha = -INF;
                     beta = INF;
@@ -3173,11 +2953,8 @@ impl Searcher {
             h.ext_used = [0; MAX_PLY];
             h.cutoff_cnt = [0; MAX_PLY];
             h.null_ply = 0;
-            h.min_nmp_ply = 0;
             h.killers = [[Move::NULL; 2]; MAX_PLY];
             h.move_stack = [(6, 0); MAX_PLY];
-            h.quiet_hidx_stack = [usize::MAX; MAX_PLY];
-            h.red_stack = [0; MAX_PLY];
             h.root_searchmoves = self.root_searchmoves.clone();
             for i in 0..MAX_PLY {
                 h.pv_len[i] = i;

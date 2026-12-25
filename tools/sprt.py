@@ -47,18 +47,19 @@ def make_engine(path, params, hash_mb, label, net=NET):
     return eng
 
 
-def play_game(a_eng, b_eng, start_fen, a_is_white, nodes, max_plies):
+def play_game(a_eng, b_eng, start_fen, a_is_white, nodes, max_plies, movetime=0):
     board = chess.Board(start_fen)
     moves = []
     white_eng = a_eng if a_is_white else b_eng
     black_eng = b_eng if a_is_white else a_eng
+    go_cmd = f"go movetime {movetime}" if movetime > 0 else f"go nodes {nodes}"
     while not board.is_game_over(claim_draw=False) and len(moves) < max_plies:
         eng = white_eng if board.turn == chess.WHITE else black_eng
         pos = f"position fen {start_fen}"
         if moves:
             pos += " moves " + " ".join(moves)
         eng.send(pos)
-        eng.send(f"go nodes {nodes}")
+        eng.send(go_cmd)
         bm = eng.wait_bestmove()
         if bm is None or bm == "0000":
             raise RuntimeError(f"no bestmove from {eng.name} at {board.fen()}")
@@ -80,8 +81,8 @@ def worker(job):
     pairs, games = [], []
     try:
         for fen in starts:
-            s1 = play_game(a_eng, b_eng, fen, True, cfg["nodes"], cfg["max_plies"])
-            s2 = play_game(a_eng, b_eng, fen, False, cfg["nodes"], cfg["max_plies"])
+            s1 = play_game(a_eng, b_eng, fen, True, cfg["nodes"], cfg["max_plies"], cfg["movetime"])
+            s2 = play_game(a_eng, b_eng, fen, False, cfg["nodes"], cfg["max_plies"], cfg["movetime"])
             games.append(s1)
             games.append(s2)
             pairs.append(s1 + s2)
@@ -120,6 +121,7 @@ def main():
     ap.add_argument("--pairs", type=int, default=2000, help="max opening pairs (2 games each)")
     ap.add_argument("--round-pairs", type=int, default=250)
     ap.add_argument("--nodes", type=int, default=25000)
+    ap.add_argument("--movetime", type=int, default=0, help="if >0, use go movetime MS instead of fixed nodes")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--hash", type=int, default=64)
     ap.add_argument("--max-plies", type=int, default=300)
@@ -145,6 +147,7 @@ def main():
         "net": args.net,
         "hash": args.hash,
         "nodes": args.nodes,
+        "movetime": args.movetime,
         "max_plies": args.max_plies,
     }
     upper = math.log((1 - args.beta) / args.alpha)
