@@ -1532,6 +1532,48 @@ impl Position {
         // K+N vs K+N has helpmates, so it is not covered here.
         wn + bn + wb.count_ones() + bb.count_ones() <= 1
     }
+
+    /// Endgame drawishness scale factor in 1/64 units (`64` = unscaled):
+    /// damps opposite-colored bishop endgames and zero-pawn lone-minor/NN sides
+    /// that NNUE tends to overestimate.
+    #[inline]
+    pub fn endgame_scale_factor(&self, score: i32) -> i32 {
+        let winner = if score >= 0 { self.stm } else { self.stm.flip() };
+        let w_pawns = self.bb[piece_index(winner, PAWN) as usize];
+        if w_pawns == 0 {
+            let wn = self.bb[piece_index(winner, KNIGHT) as usize].count_ones() as i32;
+            let wb = self.bb[piece_index(winner, BISHOP) as usize].count_ones() as i32;
+            let wr = self.bb[piece_index(winner, ROOK) as usize].count_ones() as i32;
+            let wq = self.bb[piece_index(winner, QUEEN) as usize].count_ones() as i32;
+            let npm = 3 * (wn + wb) + 5 * wr + 9 * wq;
+            if npm <= 3 {
+                return 16; // 0.25x: bare K / K+B / K+N without pawns
+            }
+            if wn == 2 && wb == 0 && wr == 0 && wq == 0 {
+                return 24; // 0.375x: K+N+N cannot force mate against bare king
+            }
+        }
+        // Opposite-colored bishops (pure bishop + pawns endgame).
+        let heavy_and_knights = self.bb[piece_index(Color::White, QUEEN) as usize]
+            | self.bb[piece_index(Color::Black, QUEEN) as usize]
+            | self.bb[piece_index(Color::White, ROOK) as usize]
+            | self.bb[piece_index(Color::Black, ROOK) as usize]
+            | self.bb[piece_index(Color::White, KNIGHT) as usize]
+            | self.bb[piece_index(Color::Black, KNIGHT) as usize];
+        if heavy_and_knights == 0 {
+            let wb = self.bb[piece_index(Color::White, BISHOP) as usize];
+            let bb = self.bb[piece_index(Color::Black, BISHOP) as usize];
+            if wb.count_ones() == 1 && bb.count_ones() == 1 {
+                const PARITY_MASK: u64 = 0xAA55_AA55_AA55_AA55;
+                if ((wb | bb) & PARITY_MASK).count_ones() == 1 {
+                    let wp = self.bb[piece_index(Color::White, PAWN) as usize].count_ones() as i32;
+                    let bp = self.bb[piece_index(Color::Black, PAWN) as usize].count_ones() as i32;
+                    return if (wp - bp).abs() <= 2 { 38 } else { 48 };
+                }
+            }
+        }
+        64
+    }
 }
 
 #[cfg(test)]
@@ -1559,6 +1601,36 @@ mod tests {
         assert!(!insufficient("6n1/8/8/8/8/8/8/KN5k w - - 0 1"));
         assert!(!insufficient("8/8/8/8/8/8/8/KB4nk w - - 0 1"));
         assert!(!insufficient("8/8/8/8/8/8/P7/K6k w - - 0 1"));
+    }
+
+    #[test]
+    fn endgame_scale_factor_cases() {
+        // Normal middlegame / startpos -> unscaled (64).
+        assert_eq!(Position::startpos().endgame_scale_factor(150), 64);
+        assert_eq!(Position::startpos().endgame_scale_factor(-150), 64);
+
+        // Opposite-colored bishops: c1 (dark) vs c8 (light), pawn diff <= 2 -> 38.
+        let ocb_close = Position::from_fen("2b3k1/5pp1/8/8/8/8/4PPP1/2B3K1 w - - 0 1");
+        assert_eq!(ocb_close.endgame_scale_factor(120), 38);
+        assert_eq!(ocb_close.endgame_scale_factor(-120), 38);
+
+        // Opposite-colored bishops with pawn diff > 2 -> 48.
+        let ocb_wide = Position::from_fen("2b3k1/8/8/8/8/8/2PPPP2/2B3K1 w - - 0 1");
+        assert_eq!(ocb_wide.endgame_scale_factor(300), 48);
+
+        // Same-colored bishops (c1 dark vs f8 dark) -> unscaled (64).
+        let scb = Position::from_fen("5bk1/5pp1/8/8/8/8/4PPP1/2B3K1 w - - 0 1");
+        assert_eq!(scb.endgame_scale_factor(120), 64);
+
+        // Zero-pawn lone minor for winning side -> 16; losing side with pawns -> 64.
+        let lone_minor = Position::from_fen("6k1/5p2/8/8/8/8/8/2B3K1 w - - 0 1");
+        assert_eq!(lone_minor.endgame_scale_factor(200), 16);
+        assert_eq!(lone_minor.endgame_scale_factor(-200), 64);
+
+        // K+N+N vs K+P -> winning white side has 2 knights and 0 pawns -> 24.
+        let knn = Position::from_fen("6k1/5p2/8/8/8/8/8/2NN2K1 w - - 0 1");
+        assert_eq!(knn.endgame_scale_factor(250), 24);
+        assert_eq!(knn.endgame_scale_factor(-250), 64);
     }
 
     #[test]

@@ -1072,52 +1072,100 @@ fn sc_update_inplace_copy_dot_fast(
         let mut s1 = _mm512_setzero_si512();
         let mut s2 = _mm512_setzero_si512();
         let mut s3 = _mm512_setzero_si512();
-        let mut i = 0usize;
-        while i < hl {
-            let mut a0 = _mm512_loadu_si512(d1.add(i) as *const __m512i);
-            let mut a1 = _mm512_loadu_si512(d1.add(i + 32) as *const __m512i);
-            let mut a2 = _mm512_loadu_si512(d1.add(i + 64) as *const __m512i);
-            let mut a3 = _mm512_loadu_si512(d1.add(i + 96) as *const __m512i);
-            for &idx in subs {
-                let r = base.add(idx * hl + i);
-                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
-                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
-                a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
-                a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+
+        macro_rules! dot128 {
+            ($a0:expr, $a1:expr, $a2:expr, $a3:expr, $i:expr) => {{
+                _mm512_storeu_si512(d1.add($i) as *mut __m512i, $a0);
+                _mm512_storeu_si512(d1.add($i + 32) as *mut __m512i, $a1);
+                _mm512_storeu_si512(d1.add($i + 64) as *mut __m512i, $a2);
+                _mm512_storeu_si512(d1.add($i + 96) as *mut __m512i, $a3);
+                _mm512_storeu_si512(d2.add($i) as *mut __m512i, $a0);
+                _mm512_storeu_si512(d2.add($i + 32) as *mut __m512i, $a1);
+                _mm512_storeu_si512(d2.add($i + 64) as *mut __m512i, $a2);
+                _mm512_storeu_si512(d2.add($i + 96) as *mut __m512i, $a3);
+
+                let v0 = _mm512_min_epi16(_mm512_max_epi16($a0, zero), v255);
+                let vw0 = _mm512_mullo_epi16(v0, _mm512_loadu_si512(wp.add($i) as *const __m512i));
+                s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(vw0, v0));
+
+                let v1 = _mm512_min_epi16(_mm512_max_epi16($a1, zero), v255);
+                let vw1 = _mm512_mullo_epi16(v1, _mm512_loadu_si512(wp.add($i + 32) as *const __m512i));
+                s1 = _mm512_add_epi32(s1, _mm512_madd_epi16(vw1, v1));
+
+                let v2 = _mm512_min_epi16(_mm512_max_epi16($a2, zero), v255);
+                let vw2 = _mm512_mullo_epi16(v2, _mm512_loadu_si512(wp.add($i + 64) as *const __m512i));
+                s2 = _mm512_add_epi32(s2, _mm512_madd_epi16(vw2, v2));
+
+                let v3 = _mm512_min_epi16(_mm512_max_epi16($a3, zero), v255);
+                let vw3 = _mm512_mullo_epi16(v3, _mm512_loadu_si512(wp.add($i + 96) as *const __m512i));
+                s3 = _mm512_add_epi32(s3, _mm512_madd_epi16(vw3, v3));
+            }};
+        }
+
+        if subs.len() == 1 && adds.len() == 1 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i) as *const __m512i), _mm512_loadu_si512(r0.add(i) as *const __m512i)), _mm512_loadu_si512(p0.add(i) as *const __m512i));
+                let a1 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i + 32) as *const __m512i), _mm512_loadu_si512(r0.add(i + 32) as *const __m512i)), _mm512_loadu_si512(p0.add(i + 32) as *const __m512i));
+                let a2 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i + 64) as *const __m512i), _mm512_loadu_si512(r0.add(i + 64) as *const __m512i)), _mm512_loadu_si512(p0.add(i + 64) as *const __m512i));
+                let a3 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i + 96) as *const __m512i), _mm512_loadu_si512(r0.add(i + 96) as *const __m512i)), _mm512_loadu_si512(p0.add(i + 96) as *const __m512i));
+                dot128!(a0, a1, a2, a3, i);
+                i += 128;
             }
-            for &idx in adds {
-                let r = base.add(idx * hl + i);
-                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
-                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
-                a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
-                a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+        } else if subs.len() == 2 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i) as *const __m512i), _mm512_loadu_si512(r1.add(i) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i) as *const __m512i), _mm512_loadu_si512(p1.add(i) as *const __m512i)));
+                let a1 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i + 32) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 32) as *const __m512i), _mm512_loadu_si512(r1.add(i + 32) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 32) as *const __m512i), _mm512_loadu_si512(p1.add(i + 32) as *const __m512i)));
+                let a2 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i + 64) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 64) as *const __m512i), _mm512_loadu_si512(r1.add(i + 64) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 64) as *const __m512i), _mm512_loadu_si512(p1.add(i + 64) as *const __m512i)));
+                let a3 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(d1.add(i + 96) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 96) as *const __m512i), _mm512_loadu_si512(r1.add(i + 96) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 96) as *const __m512i), _mm512_loadu_si512(p1.add(i + 96) as *const __m512i)));
+                dot128!(a0, a1, a2, a3, i);
+                i += 128;
             }
-            _mm512_storeu_si512(d1.add(i) as *mut __m512i, a0);
-            _mm512_storeu_si512(d1.add(i + 32) as *mut __m512i, a1);
-            _mm512_storeu_si512(d1.add(i + 64) as *mut __m512i, a2);
-            _mm512_storeu_si512(d1.add(i + 96) as *mut __m512i, a3);
-            _mm512_storeu_si512(d2.add(i) as *mut __m512i, a0);
-            _mm512_storeu_si512(d2.add(i + 32) as *mut __m512i, a1);
-            _mm512_storeu_si512(d2.add(i + 64) as *mut __m512i, a2);
-            _mm512_storeu_si512(d2.add(i + 96) as *mut __m512i, a3);
-
-            let v0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), v255);
-            let vw0 = _mm512_mullo_epi16(v0, _mm512_loadu_si512(wp.add(i) as *const __m512i));
-            s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(vw0, v0));
-
-            let v1 = _mm512_min_epi16(_mm512_max_epi16(a1, zero), v255);
-            let vw1 = _mm512_mullo_epi16(v1, _mm512_loadu_si512(wp.add(i + 32) as *const __m512i));
-            s1 = _mm512_add_epi32(s1, _mm512_madd_epi16(vw1, v1));
-
-            let v2 = _mm512_min_epi16(_mm512_max_epi16(a2, zero), v255);
-            let vw2 = _mm512_mullo_epi16(v2, _mm512_loadu_si512(wp.add(i + 64) as *const __m512i));
-            s2 = _mm512_add_epi32(s2, _mm512_madd_epi16(vw2, v2));
-
-            let v3 = _mm512_min_epi16(_mm512_max_epi16(a3, zero), v255);
-            let vw3 = _mm512_mullo_epi16(v3, _mm512_loadu_si512(wp.add(i + 96) as *const __m512i));
-            s3 = _mm512_add_epi32(s3, _mm512_madd_epi16(vw3, v3));
-
-            i += 128;
+        } else {
+            let mut sub_ptrs = [std::ptr::null::<i16>(); 64];
+            let mut add_ptrs = [std::ptr::null::<i16>(); 64];
+            let ns = subs.len();
+            let na = adds.len();
+            for k in 0..ns {
+                let p = base.add(*subs.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *sub_ptrs.get_unchecked_mut(k) = p;
+            }
+            for k in 0..na {
+                let p = base.add(*adds.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *add_ptrs.get_unchecked_mut(k) = p;
+            }
+            let mut i = 0usize;
+            while i < hl {
+                let mut a0 = _mm512_loadu_si512(d1.add(i) as *const __m512i);
+                let mut a1 = _mm512_loadu_si512(d1.add(i + 32) as *const __m512i);
+                let mut a2 = _mm512_loadu_si512(d1.add(i + 64) as *const __m512i);
+                let mut a3 = _mm512_loadu_si512(d1.add(i + 96) as *const __m512i);
+                for k in 0..ns {
+                    let r = (*sub_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                    a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                    a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                    a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+                }
+                for k in 0..na {
+                    let r = (*add_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                    a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                    a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                    a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+                }
+                dot128!(a0, a1, a2, a3, i);
+                i += 128;
+            }
         }
         hsum512_epi32(_mm512_add_epi32(
             _mm512_add_epi32(s0, s1),
@@ -1150,52 +1198,100 @@ fn sc_update_inplace_copy_dot_fast(
         let mut s1 = _mm256_setzero_si256();
         let mut s2 = _mm256_setzero_si256();
         let mut s3 = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i < hl {
-            let mut a0 = _mm256_loadu_si256(d1.add(i) as *const __m256i);
-            let mut a1 = _mm256_loadu_si256(d1.add(i + 16) as *const __m256i);
-            let mut a2 = _mm256_loadu_si256(d1.add(i + 32) as *const __m256i);
-            let mut a3 = _mm256_loadu_si256(d1.add(i + 48) as *const __m256i);
-            for &idx in subs {
-                let r = base.add(idx * hl + i);
-                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
-                a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
-                a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
-                a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+
+        macro_rules! dot64 {
+            ($a0:expr, $a1:expr, $a2:expr, $a3:expr, $i:expr) => {{
+                _mm256_storeu_si256(d1.add($i) as *mut __m256i, $a0);
+                _mm256_storeu_si256(d1.add($i + 16) as *mut __m256i, $a1);
+                _mm256_storeu_si256(d1.add($i + 32) as *mut __m256i, $a2);
+                _mm256_storeu_si256(d1.add($i + 48) as *mut __m256i, $a3);
+                _mm256_storeu_si256(d2.add($i) as *mut __m256i, $a0);
+                _mm256_storeu_si256(d2.add($i + 16) as *mut __m256i, $a1);
+                _mm256_storeu_si256(d2.add($i + 32) as *mut __m256i, $a2);
+                _mm256_storeu_si256(d2.add($i + 48) as *mut __m256i, $a3);
+
+                let v0 = _mm256_min_epi16(_mm256_max_epi16($a0, zero), v255);
+                let vw0 = _mm256_mullo_epi16(v0, _mm256_loadu_si256(wp.add($i) as *const __m256i));
+                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vw0, v0));
+
+                let v1 = _mm256_min_epi16(_mm256_max_epi16($a1, zero), v255);
+                let vw1 = _mm256_mullo_epi16(v1, _mm256_loadu_si256(wp.add($i + 16) as *const __m256i));
+                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vw1, v1));
+
+                let v2 = _mm256_min_epi16(_mm256_max_epi16($a2, zero), v255);
+                let vw2 = _mm256_mullo_epi16(v2, _mm256_loadu_si256(wp.add($i + 32) as *const __m256i));
+                s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vw2, v2));
+
+                let v3 = _mm256_min_epi16(_mm256_max_epi16($a3, zero), v255);
+                let vw3 = _mm256_mullo_epi16(v3, _mm256_loadu_si256(wp.add($i + 48) as *const __m256i));
+                s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vw3, v3));
+            }};
+        }
+
+        if subs.len() == 1 && adds.len() == 1 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i) as *const __m256i), _mm256_loadu_si256(r0.add(i) as *const __m256i)), _mm256_loadu_si256(p0.add(i) as *const __m256i));
+                let a1 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i + 16) as *const __m256i), _mm256_loadu_si256(r0.add(i + 16) as *const __m256i)), _mm256_loadu_si256(p0.add(i + 16) as *const __m256i));
+                let a2 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i + 32) as *const __m256i), _mm256_loadu_si256(r0.add(i + 32) as *const __m256i)), _mm256_loadu_si256(p0.add(i + 32) as *const __m256i));
+                let a3 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i + 48) as *const __m256i), _mm256_loadu_si256(r0.add(i + 48) as *const __m256i)), _mm256_loadu_si256(p0.add(i + 48) as *const __m256i));
+                dot64!(a0, a1, a2, a3, i);
+                i += 64;
             }
-            for &idx in adds {
-                let r = base.add(idx * hl + i);
-                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
-                a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
-                a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
-                a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+        } else if subs.len() == 2 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i) as *const __m256i), _mm256_loadu_si256(r1.add(i) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i) as *const __m256i), _mm256_loadu_si256(p1.add(i) as *const __m256i)));
+                let a1 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i + 16) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 16) as *const __m256i), _mm256_loadu_si256(r1.add(i + 16) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 16) as *const __m256i), _mm256_loadu_si256(p1.add(i + 16) as *const __m256i)));
+                let a2 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i + 32) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 32) as *const __m256i), _mm256_loadu_si256(r1.add(i + 32) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 32) as *const __m256i), _mm256_loadu_si256(p1.add(i + 32) as *const __m256i)));
+                let a3 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(d1.add(i + 48) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 48) as *const __m256i), _mm256_loadu_si256(r1.add(i + 48) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 48) as *const __m256i), _mm256_loadu_si256(p1.add(i + 48) as *const __m256i)));
+                dot64!(a0, a1, a2, a3, i);
+                i += 64;
             }
-            _mm256_storeu_si256(d1.add(i) as *mut __m256i, a0);
-            _mm256_storeu_si256(d1.add(i + 16) as *mut __m256i, a1);
-            _mm256_storeu_si256(d1.add(i + 32) as *mut __m256i, a2);
-            _mm256_storeu_si256(d1.add(i + 48) as *mut __m256i, a3);
-            _mm256_storeu_si256(d2.add(i) as *mut __m256i, a0);
-            _mm256_storeu_si256(d2.add(i + 16) as *mut __m256i, a1);
-            _mm256_storeu_si256(d2.add(i + 32) as *mut __m256i, a2);
-            _mm256_storeu_si256(d2.add(i + 48) as *mut __m256i, a3);
-
-            let v0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), v255);
-            let vw0 = _mm256_mullo_epi16(v0, _mm256_loadu_si256(wp.add(i) as *const __m256i));
-            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vw0, v0));
-
-            let v1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), v255);
-            let vw1 = _mm256_mullo_epi16(v1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i));
-            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vw1, v1));
-
-            let v2 = _mm256_min_epi16(_mm256_max_epi16(a2, zero), v255);
-            let vw2 = _mm256_mullo_epi16(v2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i));
-            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vw2, v2));
-
-            let v3 = _mm256_min_epi16(_mm256_max_epi16(a3, zero), v255);
-            let vw3 = _mm256_mullo_epi16(v3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i));
-            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vw3, v3));
-
-            i += 64;
+        } else {
+            let mut sub_ptrs = [std::ptr::null::<i16>(); 64];
+            let mut add_ptrs = [std::ptr::null::<i16>(); 64];
+            let ns = subs.len();
+            let na = adds.len();
+            for k in 0..ns {
+                let p = base.add(*subs.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *sub_ptrs.get_unchecked_mut(k) = p;
+            }
+            for k in 0..na {
+                let p = base.add(*adds.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *add_ptrs.get_unchecked_mut(k) = p;
+            }
+            let mut i = 0usize;
+            while i < hl {
+                let mut a0 = _mm256_loadu_si256(d1.add(i) as *const __m256i);
+                let mut a1 = _mm256_loadu_si256(d1.add(i + 16) as *const __m256i);
+                let mut a2 = _mm256_loadu_si256(d1.add(i + 32) as *const __m256i);
+                let mut a3 = _mm256_loadu_si256(d1.add(i + 48) as *const __m256i);
+                for k in 0..ns {
+                    let r = (*sub_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
+                    a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
+                    a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
+                    a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+                }
+                for k in 0..na {
+                    let r = (*add_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
+                    a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
+                    a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
+                    a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+                }
+                dot64!(a0, a1, a2, a3, i);
+                i += 64;
+            }
         }
         hsum256_epi32(_mm256_add_epi32(
             _mm256_add_epi32(s0, s1),
@@ -1503,48 +1599,99 @@ fn sc_apply_multi_dot_fast(
         let mut s1 = _mm512_setzero_si512();
         let mut s2 = _mm512_setzero_si512();
         let mut s3 = _mm512_setzero_si512();
-        let mut i = 0usize;
-        while i < hl {
-            let mut a0 = _mm512_loadu_si512(sp.add(i) as *const __m512i);
-            let mut a1 = _mm512_loadu_si512(sp.add(i + 32) as *const __m512i);
-            let mut a2 = _mm512_loadu_si512(sp.add(i + 64) as *const __m512i);
-            let mut a3 = _mm512_loadu_si512(sp.add(i + 96) as *const __m512i);
-            for &idx in subs {
-                let r = base.add(idx * hl + i);
-                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
-                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
-                a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
-                a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+
+        macro_rules! store_dot128 {
+            ($a0:expr, $a1:expr, $a2:expr, $a3:expr, $i:expr) => {{
+                _mm512_storeu_si512(dp.add($i) as *mut __m512i, $a0);
+                _mm512_storeu_si512(dp.add($i + 32) as *mut __m512i, $a1);
+                _mm512_storeu_si512(dp.add($i + 64) as *mut __m512i, $a2);
+                _mm512_storeu_si512(dp.add($i + 96) as *mut __m512i, $a3);
+
+                let v0 = _mm512_min_epi16(_mm512_max_epi16($a0, zero), v255);
+                let vw0 = _mm512_mullo_epi16(v0, _mm512_loadu_si512(wp.add($i) as *const __m512i));
+                s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(vw0, v0));
+
+                let v1 = _mm512_min_epi16(_mm512_max_epi16($a1, zero), v255);
+                let vw1 = _mm512_mullo_epi16(v1, _mm512_loadu_si512(wp.add($i + 32) as *const __m512i));
+                s1 = _mm512_add_epi32(s1, _mm512_madd_epi16(vw1, v1));
+
+                let v2 = _mm512_min_epi16(_mm512_max_epi16($a2, zero), v255);
+                let vw2 = _mm512_mullo_epi16(v2, _mm512_loadu_si512(wp.add($i + 64) as *const __m512i));
+                s2 = _mm512_add_epi32(s2, _mm512_madd_epi16(vw2, v2));
+
+                let v3 = _mm512_min_epi16(_mm512_max_epi16($a3, zero), v255);
+                let vw3 = _mm512_mullo_epi16(v3, _mm512_loadu_si512(wp.add($i + 96) as *const __m512i));
+                s3 = _mm512_add_epi32(s3, _mm512_madd_epi16(vw3, v3));
+            }};
+        }
+
+        if subs.len() == 2 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i) as *const __m512i), _mm512_loadu_si512(r1.add(i) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i) as *const __m512i), _mm512_loadu_si512(p1.add(i) as *const __m512i)));
+                let a1 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i + 32) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 32) as *const __m512i), _mm512_loadu_si512(r1.add(i + 32) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 32) as *const __m512i), _mm512_loadu_si512(p1.add(i + 32) as *const __m512i)));
+                let a2 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i + 64) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 64) as *const __m512i), _mm512_loadu_si512(r1.add(i + 64) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 64) as *const __m512i), _mm512_loadu_si512(p1.add(i + 64) as *const __m512i)));
+                let a3 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i + 96) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 96) as *const __m512i), _mm512_loadu_si512(r1.add(i + 96) as *const __m512i))), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 96) as *const __m512i), _mm512_loadu_si512(p1.add(i + 96) as *const __m512i)));
+                store_dot128!(a0, a1, a2, a3, i);
+                i += 128;
             }
-            for &idx in adds {
-                let r = base.add(idx * hl + i);
-                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
-                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
-                a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
-                a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+        } else if subs.len() == 3 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let r2 = base.add(*subs.get_unchecked(2) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i) as *const __m512i), _mm512_loadu_si512(r1.add(i) as *const __m512i))), _mm512_loadu_si512(r2.add(i) as *const __m512i)), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i) as *const __m512i), _mm512_loadu_si512(p1.add(i) as *const __m512i)));
+                let a1 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i + 32) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 32) as *const __m512i), _mm512_loadu_si512(r1.add(i + 32) as *const __m512i))), _mm512_loadu_si512(r2.add(i + 32) as *const __m512i)), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 32) as *const __m512i), _mm512_loadu_si512(p1.add(i + 32) as *const __m512i)));
+                let a2 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i + 64) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 64) as *const __m512i), _mm512_loadu_si512(r1.add(i + 64) as *const __m512i))), _mm512_loadu_si512(r2.add(i + 64) as *const __m512i)), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 64) as *const __m512i), _mm512_loadu_si512(p1.add(i + 64) as *const __m512i)));
+                let a3 = _mm512_add_epi16(_mm512_sub_epi16(_mm512_sub_epi16(_mm512_loadu_si512(sp.add(i + 96) as *const __m512i), _mm512_add_epi16(_mm512_loadu_si512(r0.add(i + 96) as *const __m512i), _mm512_loadu_si512(r1.add(i + 96) as *const __m512i))), _mm512_loadu_si512(r2.add(i + 96) as *const __m512i)), _mm512_add_epi16(_mm512_loadu_si512(p0.add(i + 96) as *const __m512i), _mm512_loadu_si512(p1.add(i + 96) as *const __m512i)));
+                store_dot128!(a0, a1, a2, a3, i);
+                i += 128;
             }
-            _mm512_storeu_si512(dp.add(i) as *mut __m512i, a0);
-            _mm512_storeu_si512(dp.add(i + 32) as *mut __m512i, a1);
-            _mm512_storeu_si512(dp.add(i + 64) as *mut __m512i, a2);
-            _mm512_storeu_si512(dp.add(i + 96) as *mut __m512i, a3);
-
-            let v0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), v255);
-            let vw0 = _mm512_mullo_epi16(v0, _mm512_loadu_si512(wp.add(i) as *const __m512i));
-            s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(vw0, v0));
-
-            let v1 = _mm512_min_epi16(_mm512_max_epi16(a1, zero), v255);
-            let vw1 = _mm512_mullo_epi16(v1, _mm512_loadu_si512(wp.add(i + 32) as *const __m512i));
-            s1 = _mm512_add_epi32(s1, _mm512_madd_epi16(vw1, v1));
-
-            let v2 = _mm512_min_epi16(_mm512_max_epi16(a2, zero), v255);
-            let vw2 = _mm512_mullo_epi16(v2, _mm512_loadu_si512(wp.add(i + 64) as *const __m512i));
-            s2 = _mm512_add_epi32(s2, _mm512_madd_epi16(vw2, v2));
-
-            let v3 = _mm512_min_epi16(_mm512_max_epi16(a3, zero), v255);
-            let vw3 = _mm512_mullo_epi16(v3, _mm512_loadu_si512(wp.add(i + 96) as *const __m512i));
-            s3 = _mm512_add_epi32(s3, _mm512_madd_epi16(vw3, v3));
-
-            i += 128;
+        } else {
+            let mut sub_ptrs = [std::ptr::null::<i16>(); 32];
+            let mut add_ptrs = [std::ptr::null::<i16>(); 32];
+            let ns = subs.len();
+            let na = adds.len();
+            for k in 0..ns {
+                let p = base.add(*subs.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *sub_ptrs.get_unchecked_mut(k) = p;
+            }
+            for k in 0..na {
+                let p = base.add(*adds.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *add_ptrs.get_unchecked_mut(k) = p;
+            }
+            let mut i = 0usize;
+            while i < hl {
+                let mut a0 = _mm512_loadu_si512(sp.add(i) as *const __m512i);
+                let mut a1 = _mm512_loadu_si512(sp.add(i + 32) as *const __m512i);
+                let mut a2 = _mm512_loadu_si512(sp.add(i + 64) as *const __m512i);
+                let mut a3 = _mm512_loadu_si512(sp.add(i + 96) as *const __m512i);
+                for k in 0..ns {
+                    let r = (*sub_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                    a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                    a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                    a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+                }
+                for k in 0..na {
+                    let r = (*add_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                    a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                    a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                    a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+                }
+                store_dot128!(a0, a1, a2, a3, i);
+                i += 128;
+            }
         }
         hsum512_epi32(_mm512_add_epi32(
             _mm512_add_epi32(s0, s1),
@@ -1577,48 +1724,99 @@ fn sc_apply_multi_dot_fast(
         let mut s1 = _mm256_setzero_si256();
         let mut s2 = _mm256_setzero_si256();
         let mut s3 = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i < hl {
-            let mut a0 = _mm256_loadu_si256(sp.add(i) as *const __m256i);
-            let mut a1 = _mm256_loadu_si256(sp.add(i + 16) as *const __m256i);
-            let mut a2 = _mm256_loadu_si256(sp.add(i + 32) as *const __m256i);
-            let mut a3 = _mm256_loadu_si256(sp.add(i + 48) as *const __m256i);
-            for &idx in subs {
-                let r = base.add(idx * hl + i);
-                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
-                a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
-                a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
-                a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+
+        macro_rules! store_dot64 {
+            ($a0:expr, $a1:expr, $a2:expr, $a3:expr, $i:expr) => {{
+                _mm256_storeu_si256(dp.add($i) as *mut __m256i, $a0);
+                _mm256_storeu_si256(dp.add($i + 16) as *mut __m256i, $a1);
+                _mm256_storeu_si256(dp.add($i + 32) as *mut __m256i, $a2);
+                _mm256_storeu_si256(dp.add($i + 48) as *mut __m256i, $a3);
+
+                let v0 = _mm256_min_epi16(_mm256_max_epi16($a0, zero), v255);
+                let vw0 = _mm256_mullo_epi16(v0, _mm256_loadu_si256(wp.add($i) as *const __m256i));
+                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vw0, v0));
+
+                let v1 = _mm256_min_epi16(_mm256_max_epi16($a1, zero), v255);
+                let vw1 = _mm256_mullo_epi16(v1, _mm256_loadu_si256(wp.add($i + 16) as *const __m256i));
+                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vw1, v1));
+
+                let v2 = _mm256_min_epi16(_mm256_max_epi16($a2, zero), v255);
+                let vw2 = _mm256_mullo_epi16(v2, _mm256_loadu_si256(wp.add($i + 32) as *const __m256i));
+                s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vw2, v2));
+
+                let v3 = _mm256_min_epi16(_mm256_max_epi16($a3, zero), v255);
+                let vw3 = _mm256_mullo_epi16(v3, _mm256_loadu_si256(wp.add($i + 48) as *const __m256i));
+                s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vw3, v3));
+            }};
+        }
+
+        if subs.len() == 2 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i) as *const __m256i), _mm256_loadu_si256(r1.add(i) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i) as *const __m256i), _mm256_loadu_si256(p1.add(i) as *const __m256i)));
+                let a1 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 16) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 16) as *const __m256i), _mm256_loadu_si256(r1.add(i + 16) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 16) as *const __m256i), _mm256_loadu_si256(p1.add(i + 16) as *const __m256i)));
+                let a2 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 32) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 32) as *const __m256i), _mm256_loadu_si256(r1.add(i + 32) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 32) as *const __m256i), _mm256_loadu_si256(p1.add(i + 32) as *const __m256i)));
+                let a3 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 48) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 48) as *const __m256i), _mm256_loadu_si256(r1.add(i + 48) as *const __m256i))), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 48) as *const __m256i), _mm256_loadu_si256(p1.add(i + 48) as *const __m256i)));
+                store_dot64!(a0, a1, a2, a3, i);
+                i += 64;
             }
-            for &idx in adds {
-                let r = base.add(idx * hl + i);
-                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
-                a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
-                a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
-                a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+        } else if subs.len() == 3 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let r2 = base.add(*subs.get_unchecked(2) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i) as *const __m256i), _mm256_loadu_si256(r1.add(i) as *const __m256i))), _mm256_loadu_si256(r2.add(i) as *const __m256i)), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i) as *const __m256i), _mm256_loadu_si256(p1.add(i) as *const __m256i)));
+                let a1 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 16) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 16) as *const __m256i), _mm256_loadu_si256(r1.add(i + 16) as *const __m256i))), _mm256_loadu_si256(r2.add(i + 16) as *const __m256i)), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 16) as *const __m256i), _mm256_loadu_si256(p1.add(i + 16) as *const __m256i)));
+                let a2 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 32) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 32) as *const __m256i), _mm256_loadu_si256(r1.add(i + 32) as *const __m256i))), _mm256_loadu_si256(r2.add(i + 32) as *const __m256i)), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 32) as *const __m256i), _mm256_loadu_si256(p1.add(i + 32) as *const __m256i)));
+                let a3 = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 48) as *const __m256i), _mm256_add_epi16(_mm256_loadu_si256(r0.add(i + 48) as *const __m256i), _mm256_loadu_si256(r1.add(i + 48) as *const __m256i))), _mm256_loadu_si256(r2.add(i + 48) as *const __m256i)), _mm256_add_epi16(_mm256_loadu_si256(p0.add(i + 48) as *const __m256i), _mm256_loadu_si256(p1.add(i + 48) as *const __m256i)));
+                store_dot64!(a0, a1, a2, a3, i);
+                i += 64;
             }
-            _mm256_storeu_si256(dp.add(i) as *mut __m256i, a0);
-            _mm256_storeu_si256(dp.add(i + 16) as *mut __m256i, a1);
-            _mm256_storeu_si256(dp.add(i + 32) as *mut __m256i, a2);
-            _mm256_storeu_si256(dp.add(i + 48) as *mut __m256i, a3);
-
-            let v0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), v255);
-            let vw0 = _mm256_mullo_epi16(v0, _mm256_loadu_si256(wp.add(i) as *const __m256i));
-            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vw0, v0));
-
-            let v1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), v255);
-            let vw1 = _mm256_mullo_epi16(v1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i));
-            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vw1, v1));
-
-            let v2 = _mm256_min_epi16(_mm256_max_epi16(a2, zero), v255);
-            let vw2 = _mm256_mullo_epi16(v2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i));
-            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vw2, v2));
-
-            let v3 = _mm256_min_epi16(_mm256_max_epi16(a3, zero), v255);
-            let vw3 = _mm256_mullo_epi16(v3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i));
-            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vw3, v3));
-
-            i += 64;
+        } else {
+            let mut sub_ptrs = [std::ptr::null::<i16>(); 32];
+            let mut add_ptrs = [std::ptr::null::<i16>(); 32];
+            let ns = subs.len();
+            let na = adds.len();
+            for k in 0..ns {
+                let p = base.add(*subs.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *sub_ptrs.get_unchecked_mut(k) = p;
+            }
+            for k in 0..na {
+                let p = base.add(*adds.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *add_ptrs.get_unchecked_mut(k) = p;
+            }
+            let mut i = 0usize;
+            while i < hl {
+                let mut a0 = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+                let mut a1 = _mm256_loadu_si256(sp.add(i + 16) as *const __m256i);
+                let mut a2 = _mm256_loadu_si256(sp.add(i + 32) as *const __m256i);
+                let mut a3 = _mm256_loadu_si256(sp.add(i + 48) as *const __m256i);
+                for k in 0..ns {
+                    let r = (*sub_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
+                    a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
+                    a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
+                    a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+                }
+                for k in 0..na {
+                    let r = (*add_ptrs.get_unchecked(k)).add(i);
+                    a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
+                    a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
+                    a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
+                    a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+                }
+                store_dot64!(a0, a1, a2, a3, i);
+                i += 64;
+            }
         }
         hsum256_epi32(_mm256_add_epi32(
             _mm256_add_epi32(s0, s1),

@@ -79,7 +79,7 @@ BUILTIN_SUITE: List[EpdCase] = [
     EpdCase("END.05", "endgame", "8/8/4kpp1/3p1b2/p6P/2B5/6P1/6K1 b - - 0 1", ["a3", "Be4", "Kd6"], []),
     EpdCase("END.06", "endgame", "6k1/5pp1/p2p3p/1p1P4/2r1P3/P1R3PP/1P3PK1/8 w - - 0 1", ["Rxc4"], []),
     # --- Chess960 Castling & Opening Tactics ---
-    EpdCase("F960.01", "chess960", "4k3/8/8/8/8/8/8/R5KR w HA - 0 1", ["O-O", "O-O-O", "Re1+"], [], chess960=True),
+    EpdCase("F960.01", "chess960", "4k3/8/8/8/8/8/8/R5KR w HA - 0 1", ["O-O", "O-O-O", "Re1+", "Ra7", "Rh7", "Ra8+"], [], chess960=True),
     EpdCase("F960.02", "chess960", "4k3/8/8/8/8/8/4p3/4K2R w H - 0 1", ["Kxe2"], [], chess960=True),
     EpdCase("F960.03", "chess960", "rkbqnbnr/pppppppp/8/8/8/8/PPPPPPPP/RKBQNBNR w HAha - 0 1", [], ["f3", "g4"], chess960=True),
     EpdCase("F960.04", "chess960", "bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w KQkq - 0 1", [], ["g3"], chess960=True),
