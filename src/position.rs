@@ -89,7 +89,7 @@ pub struct State {
     pub halfmove: u16,
     pub zobrist: u64,
     pub pawn_key: u64,
-    pub nonpawn_key: u64,
+    pub nonpawn_key: [u64; 2],
     pub captured: u8,
 }
 
@@ -107,8 +107,8 @@ pub struct Position {
     pub zobrist: u64,
     /// Incremental pawn-structure key (correction-history index).
     pub pawn_key: u64,
-    /// Incremental non-pawn key (correction-history index).
-    pub nonpawn_key: u64,
+    /// Incremental per-colour non-pawn keys `[white, black]` (correction-history index).
+    pub nonpawn_key: [u64; 2],
     pub king_sq: [u8; 2],
     pub history: Vec<State>,
     /// Lazily computed NNUE state, one entry per ply from the root (see `nnue`).
@@ -134,7 +134,7 @@ impl Position {
             fullmove: 1,
             zobrist: 0,
             pawn_key: 0,
-            nonpawn_key: 0,
+            nonpawn_key: [0; 2],
             king_sq: [0; 2],
             history: Vec::with_capacity(512),
             nnue_stack: vec![Accumulator::new()],
@@ -280,6 +280,31 @@ impl Position {
 
     #[inline]
     pub fn put_piece(&mut self, pc: u8, s: u8) {
+        self.put_piece_z(pc, s, zobrist());
+    }
+
+    #[inline(always)]
+    fn put_piece_z(&mut self, pc: u8, s: u8, z: &Zobrist) {
+        let b = bb(s);
+        self.bb[pc as usize] |= b;
+        self.board[s as usize] = pc;
+        let c = piece_color(pc).idx();
+        self.occ[c] |= b;
+        self.occ[2] |= b;
+        let pt = piece_type(pc);
+        if pt == KING {
+            self.king_sq[c] = s;
+        }
+        self.zobrist ^= z.psq[pc as usize][s as usize];
+        if pt == PAWN {
+            self.pawn_key ^= z.pawn_psq[c][s as usize];
+        } else {
+            self.nonpawn_key[c] ^= z.nonpawn_psq[pc as usize][s as usize];
+        }
+    }
+
+    #[inline(always)]
+    fn put_piece_nohash(&mut self, pc: u8, s: u8) {
         let b = bb(s);
         self.bb[pc as usize] |= b;
         self.board[s as usize] = pc;
@@ -289,28 +314,37 @@ impl Position {
         if piece_type(pc) == KING {
             self.king_sq[c] = s;
         }
-        self.zobrist ^= zobrist().psq[pc as usize][s as usize];
-        if piece_type(pc) == PAWN {
-            self.pawn_key ^= zobrist().pawn_psq[c][s as usize];
-        } else {
-            self.nonpawn_key ^= zobrist().nonpawn_psq[pc as usize][s as usize];
-        }
     }
 
     #[inline]
     pub fn remove_piece(&mut self, pc: u8, s: u8) {
+        self.remove_piece_z(pc, s, zobrist());
+    }
+
+    #[inline(always)]
+    fn remove_piece_z(&mut self, pc: u8, s: u8, z: &Zobrist) {
         let b = bb(s);
         self.bb[pc as usize] &= !b;
         self.board[s as usize] = EMPTY;
         let c = piece_color(pc).idx();
         self.occ[c] &= !b;
         self.occ[2] &= !b;
-        self.zobrist ^= zobrist().psq[pc as usize][s as usize];
+        self.zobrist ^= z.psq[pc as usize][s as usize];
         if piece_type(pc) == PAWN {
-            self.pawn_key ^= zobrist().pawn_psq[c][s as usize];
+            self.pawn_key ^= z.pawn_psq[c][s as usize];
         } else {
-            self.nonpawn_key ^= zobrist().nonpawn_psq[pc as usize][s as usize];
+            self.nonpawn_key[c] ^= z.nonpawn_psq[pc as usize][s as usize];
         }
+    }
+
+    #[inline(always)]
+    fn remove_piece_nohash(&mut self, pc: u8, s: u8) {
+        let b = bb(s);
+        self.bb[pc as usize] &= !b;
+        self.board[s as usize] = EMPTY;
+        let c = piece_color(pc).idx();
+        self.occ[c] &= !b;
+        self.occ[2] &= !b;
     }
 
     pub fn compute_zobrist(&self) -> u64 {
@@ -344,24 +378,25 @@ impl Position {
         k
     }
 
-    pub fn compute_nonpawn_key(&self) -> u64 {
-        let mut k = 0u64;
+    pub fn compute_nonpawn_key(&self) -> [u64; 2] {
+        let mut k = [0u64; 2];
         for pc in 0..12u8 {
             if piece_type(pc) == PAWN {
                 continue;
             }
+            let c = piece_color(pc).idx();
             let mut b = self.bb[pc as usize];
             while b != 0 {
                 let s = pop_lsb(&mut b);
-                k ^= zobrist().nonpawn_psq[pc as usize][s as usize];
+                k[c] ^= zobrist().nonpawn_psq[pc as usize][s as usize];
             }
         }
         k
     }
 
-    /// Is `s` attacked by any piece of colour `by`?
+    /// Is `s` attacked by any piece of colour `by` under occupancy `occ`?
     #[inline]
-    pub fn is_attacked(&self, s: u8, by: Color) -> bool {
+    pub fn is_attacked_occ(&self, s: u8, by: Color, occ: Bitboard) -> bool {
         let b = by.idx();
         let t = tables();
         let m = magics::magics();
@@ -374,7 +409,6 @@ impl Position {
         if t.king[s as usize] & self.bb[piece_index(by, KING) as usize] != 0 {
             return true;
         }
-        let occ = self.occ[2];
         let diag = self.bb[piece_index(by, BISHOP) as usize] | self.bb[piece_index(by, QUEEN) as usize];
         if diag != 0 && m.bishop_attacks(s, occ) & diag != 0 {
             return true;
@@ -382,6 +416,132 @@ impl Position {
         let line = self.bb[piece_index(by, ROOK) as usize] | self.bb[piece_index(by, QUEEN) as usize];
         if line != 0 && m.rook_attacks(s, occ) & line != 0 {
             return true;
+        }
+        false
+    }
+
+    /// Is `s` attacked by any piece of colour `by`?
+    #[inline]
+    pub fn is_attacked(&self, s: u8, by: Color) -> bool {
+        self.is_attacked_occ(s, by, self.occ[2])
+    }
+
+    /// Bitboard of pieces of colour `by` attacking square `s` under occupancy `occ`.
+    #[inline]
+    pub fn attackers_to_color(&self, s: u8, by: Color, occ: Bitboard) -> Bitboard {
+        let b = by.idx();
+        let t = tables();
+        let m = magics::magics();
+        let diag = self.bb[piece_index(by, BISHOP) as usize] | self.bb[piece_index(by, QUEEN) as usize];
+        let line = self.bb[piece_index(by, ROOK) as usize] | self.bb[piece_index(by, QUEEN) as usize];
+        (t.pawn[b ^ 1][s as usize] & self.bb[piece_index(by, PAWN) as usize])
+            | (t.knight[s as usize] & self.bb[piece_index(by, KNIGHT) as usize])
+            | (t.king[s as usize] & self.bb[piece_index(by, KING) as usize])
+            | (if diag != 0 { m.bishop_attacks(s, occ) & diag } else { 0 })
+            | (if line != 0 { m.rook_attacks(s, occ) & line } else { 0 })
+    }
+
+    /// All pieces (of either colour) that are the sole blocker between
+    /// `king_sq[c]` and an enemy slider. Mask with `occ[c]` for pinned pieces,
+    /// or call on `stm.flip()` and mask with `occ[stm]` for discovered-check
+    /// candidates.
+    #[inline]
+    pub fn blockers_for_king(&self, c: Color) -> Bitboard {
+        let ksq = self.king_sq[c.idx()];
+        let them = c.flip();
+        let t = tables();
+        let diag = self.bb[piece_index(them, BISHOP) as usize]
+            | self.bb[piece_index(them, QUEEN) as usize];
+        let line = self.bb[piece_index(them, ROOK) as usize]
+            | self.bb[piece_index(them, QUEEN) as usize];
+        let mut snipers =
+            (t.bishop_rays[ksq as usize] & diag) | (t.rook_rays[ksq as usize] & line);
+        let occ = self.occ[2];
+        let mut blockers = 0u64;
+        while snipers != 0 {
+            let s = pop_lsb(&mut snipers);
+            let b = t.between[ksq as usize][s as usize] & occ;
+            if b != 0 && (b & (b - 1)) == 0 {
+                blockers |= b;
+            }
+        }
+        blockers
+    }
+
+    /// Fast O(1) legality check for a pseudo-legal move `m` before `make_move`,
+    /// using precomputed `pinned = self.blockers_for_king(self.stm) & self.occ[self.stm.idx()]`.
+    #[inline]
+    pub fn is_legal_fast(&self, m: Move, pinned: Bitboard, in_check: bool) -> bool {
+        let us = self.stm;
+        let them = us.flip();
+        let ksq = self.king_sq[us.idx()];
+        let from = m.from();
+        let to = m.to();
+
+        if m.is_ep() {
+            let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
+            let occ = (self.occ[2] ^ bb(from) ^ bb(cap_sq)) | bb(to);
+            let mag = magics::magics();
+            let diag = self.bb[piece_index(them, BISHOP) as usize]
+                | self.bb[piece_index(them, QUEEN) as usize];
+            let line = self.bb[piece_index(them, ROOK) as usize]
+                | self.bb[piece_index(them, QUEEN) as usize];
+            if (diag != 0 && (mag.bishop_attacks(ksq, occ) & diag) != 0)
+                || (line != 0 && (mag.rook_attacks(ksq, occ) & line) != 0)
+            {
+                return false;
+            }
+            if !in_check {
+                return true;
+            }
+            let t = tables();
+            let pawns = self.bb[piece_index(them, PAWN) as usize] ^ bb(cap_sq);
+            if (t.pawn[us.idx()][ksq as usize] & pawns) != 0 {
+                return false;
+            }
+            return (t.knight[ksq as usize] & self.bb[piece_index(them, KNIGHT) as usize]) == 0;
+        }
+
+        if m.is_castle() {
+            return true;
+        }
+
+        if from == ksq {
+            return !self.is_attacked_occ(to, them, self.occ[2] ^ bb(ksq));
+        }
+
+        if !in_check {
+            return (pinned & bb(from)) == 0
+                || (tables().line[ksq as usize][from as usize] & bb(to)) != 0;
+        }
+
+        if (pinned & bb(from)) != 0 {
+            return false;
+        }
+        let checkers = self.attackers_to_color(ksq, them, self.occ[2]);
+        if (checkers & (checkers - 1)) != 0 {
+            return false;
+        }
+        let ck = checkers.trailing_zeros() as u8;
+        ((tables().between[ksq as usize][ck as usize] | bb(ck)) & bb(to)) != 0
+    }
+
+    /// Fast check detection using precomputed `check_sq = self.check_squares()`
+    /// and `dc = self.blockers_for_king(self.stm.flip()) & self.occ[self.stm.idx()]`.
+    #[inline]
+    pub fn gives_check_fast(&self, m: Move, check_sq: &[Bitboard; 6], dc: Bitboard) -> bool {
+        if m.is_promo() || m.is_ep() || m.is_castle() {
+            return self.gives_check(m);
+        }
+        let from = m.from();
+        let to = m.to();
+        let pt = piece_type(self.board[from as usize]);
+        if (check_sq[pt] & bb(to)) != 0 {
+            return true;
+        }
+        if (dc & bb(from)) != 0 {
+            let ek = self.king_sq[self.stm.flip().idx()];
+            return (tables().line[ek as usize][from as usize] & bb(to)) == 0;
         }
         false
     }
@@ -687,31 +847,32 @@ impl Position {
             captured,
         });
 
+        let z = zobrist();
         if let Some(e) = self.ep {
-            self.zobrist ^= zobrist().ep[file_of(e) as usize];
+            self.zobrist ^= z.ep[file_of(e) as usize];
         }
         self.ep = None;
 
         if captured != EMPTY {
-            self.remove_piece(captured, cap_sq);
+            self.remove_piece_z(captured, cap_sq, z);
         }
-        self.remove_piece(pc, from);
+        self.remove_piece_z(pc, from, z);
         if flag == FLAG_PROMO {
-            self.put_piece(piece_index(us, m.promo_pt()), to);
+            self.put_piece_z(piece_index(us, m.promo_pt()), to, z);
         } else {
-            self.put_piece(pc, to);
+            self.put_piece_z(pc, to, z);
         }
         if flag == FLAG_CASTLE {
             let (rf, rt) = Position::castle_rooks(to);
             let rook = piece_index(us, ROOK);
-            self.remove_piece(rook, rf);
-            self.put_piece(rook, rt);
+            self.remove_piece_z(rook, rf, z);
+            self.put_piece_z(rook, rt, z);
         }
 
         let new_c = self.castling & CASTLING_MASK[from as usize] & CASTLING_MASK[to as usize];
         if new_c != self.castling {
             self.zobrist ^=
-                zobrist().castling[self.castling as usize] ^ zobrist().castling[new_c as usize];
+                z.castling[self.castling as usize] ^ z.castling[new_c as usize];
             self.castling = new_c;
         }
 
@@ -727,7 +888,7 @@ impl Position {
             if capturable {
                 let eps = (from + to) / 2;
                 self.ep = Some(eps);
-                self.zobrist ^= zobrist().ep[file_of(eps) as usize];
+                self.zobrist ^= z.ep[file_of(eps) as usize];
             }
         }
 
@@ -740,7 +901,7 @@ impl Position {
             self.fullmove += 1;
         }
         self.stm = us.flip();
-        self.zobrist ^= zobrist().side;
+        self.zobrist ^= z.side;
 
         // Deltas for every piece that moved; the invalidated perspective skips
         // them (it will be refreshed from scratch when next evaluated).
@@ -840,17 +1001,17 @@ impl Position {
         if flag == FLAG_CASTLE {
             let (rf, rt) = Position::castle_rooks(to);
             let rook = piece_index(us, ROOK);
-            self.remove_piece(rook, rt);
-            self.put_piece(rook, rf);
+            self.remove_piece_nohash(rook, rt);
+            self.put_piece_nohash(rook, rf);
         }
 
         if flag == FLAG_PROMO {
-            self.remove_piece(piece_index(us, m.promo_pt()), to);
-            self.put_piece(piece_index(us, PAWN), from);
+            self.remove_piece_nohash(piece_index(us, m.promo_pt()), to);
+            self.put_piece_nohash(piece_index(us, PAWN), from);
         } else {
             let pc = self.board[to as usize];
-            self.remove_piece(pc, to);
-            self.put_piece(pc, from);
+            self.remove_piece_nohash(pc, to);
+            self.put_piece_nohash(pc, from);
         }
 
         if st.captured != EMPTY {
@@ -863,7 +1024,7 @@ impl Position {
             } else {
                 to
             };
-            self.put_piece(st.captured, cap_sq);
+            self.put_piece_nohash(st.captured, cap_sq);
         }
 
         self.castling = st.castling;
@@ -999,13 +1160,11 @@ impl Position {
         false
     }
 
+    #[inline]
     pub fn has_non_pawn_material(&self, c: Color) -> bool {
-        for pt in [KNIGHT, BISHOP, ROOK, QUEEN] {
-            if self.bb[piece_index(c, pt) as usize] != 0 {
-                return true;
-            }
-        }
-        false
+        let idx = c.idx();
+        self.occ[idx]
+            != (self.bb[piece_index(c, PAWN) as usize] | self.bb[piece_index(c, KING) as usize])
     }
 
     /// K vs K, a single minor piece, or bishops-only with every bishop on the

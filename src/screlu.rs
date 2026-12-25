@@ -1,7 +1,7 @@
 //! Original Tempest SCReLU NNUE backend:
 //!   `(768 * 10 horizontally-mirrored king buckets -> HL) x 2 -> SCReLU -> 8 output buckets`
-//! Supports `HL = 768` (v1, ~11.3 MiB), `HL = 1024` (v2, ~15.0 MiB), and
-//! `HL = 1536` (v3, ~22.6 MiB), auto-detected from the Bullet `quantised.bin` file size:
+//! Supports `HL = 768` (v1, ~11.3 MiB), `HL = 1024` (v2, ~15.0 MiB),
+//! `HL = 1536` (v3, ~22.6 MiB), and `HL = 2048` (v4, ~30.1 MiB), auto-detected from the Bullet `quantised.bin` file size:
 //!   - `l0w`: `[7680][HL]` i16 (QA = 255, factoriser pre-merged)
 //!   - `l0b`: `[HL]` i16 (QA = 255)
 //!   - `l1w`: `[8][2 * HL]` i16 (QB = 64, transposed per output bucket)
@@ -15,7 +15,7 @@ use crate::types::*;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-pub const MAX_HL: usize = 1536;
+pub const MAX_HL: usize = 2048;
 pub const INPUT_BUCKETS: usize = 10;
 pub const INPUT_SIZE: usize = 768 * INPUT_BUCKETS; // 7680
 pub const OUTPUT_BUCKETS: usize = 8;
@@ -40,6 +40,8 @@ pub const NET_1024_UNPADDED: usize = net_bytes(1024).0;
 pub const NET_1024_PADDED: usize = net_bytes(1024).1;
 pub const NET_1536_UNPADDED: usize = net_bytes(1536).0;
 pub const NET_1536_PADDED: usize = net_bytes(1536).1;
+pub const NET_2048_UNPADDED: usize = net_bytes(2048).0;
+pub const NET_2048_PADDED: usize = net_bytes(2048).1;
 
 const TAG_SCRELU: u8 = 2;
 
@@ -135,7 +137,7 @@ fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: u
 #[inline(always)]
 fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: usize) {
     use std::arch::x86_64::*;
-    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 64 == 0);
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 128 == 0);
     let d = dst.as_mut_ptr();
     let s = src.as_ptr();
     let p_sub = sub.as_ptr();
@@ -143,22 +145,23 @@ fn sc_copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16], hl: u
     let mut i = 0usize;
     while i < hl {
         unsafe {
-            let v0 = _mm512_loadu_si512(s.add(i) as *const __m512i);
-            let v1 = _mm512_loadu_si512(s.add(i + 32) as *const __m512i);
-            let x0 = _mm512_loadu_si512(p_sub.add(i) as *const __m512i);
-            let x1 = _mm512_loadu_si512(p_sub.add(i + 32) as *const __m512i);
-            let y0 = _mm512_loadu_si512(p_add.add(i) as *const __m512i);
-            let y1 = _mm512_loadu_si512(p_add.add(i + 32) as *const __m512i);
-            _mm512_storeu_si512(
-                d.add(i) as *mut __m512i,
-                _mm512_add_epi16(_mm512_sub_epi16(v0, x0), y0),
-            );
-            _mm512_storeu_si512(
-                d.add(i + 32) as *mut __m512i,
-                _mm512_add_epi16(_mm512_sub_epi16(v1, x1), y1),
-            );
+            macro_rules! step {
+                ($off:expr) => {
+                    let v = _mm512_loadu_si512(s.add(i + $off) as *const __m512i);
+                    let x = _mm512_loadu_si512(p_sub.add(i + $off) as *const __m512i);
+                    let y = _mm512_loadu_si512(p_add.add(i + $off) as *const __m512i);
+                    _mm512_storeu_si512(
+                        d.add(i + $off) as *mut __m512i,
+                        _mm512_add_epi16(_mm512_sub_epi16(v, x), y),
+                    );
+                };
+            }
+            step!(0);
+            step!(32);
+            step!(64);
+            step!(96);
         }
-        i += 64;
+        i += 128;
     }
 }
 
@@ -284,7 +287,7 @@ fn sc_copy_sub2_add(
     hl: usize,
 ) {
     use std::arch::x86_64::*;
-    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 64 == 0);
+    debug_assert!(dst.len() >= hl && src.len() >= hl && hl % 128 == 0);
     let d = dst.as_mut_ptr();
     let s = src.as_ptr();
     let p_s1 = sub1.as_ptr();
@@ -293,26 +296,25 @@ fn sc_copy_sub2_add(
     let mut i = 0usize;
     while i < hl {
         unsafe {
-            let v0 = _mm512_loadu_si512(s.add(i) as *const __m512i);
-            let v1 = _mm512_loadu_si512(s.add(i + 32) as *const __m512i);
-            let r0 = _mm512_sub_epi16(
-                _mm512_sub_epi16(v0, _mm512_loadu_si512(p_s1.add(i) as *const __m512i)),
-                _mm512_loadu_si512(p_s2.add(i) as *const __m512i),
-            );
-            let r1 = _mm512_sub_epi16(
-                _mm512_sub_epi16(v1, _mm512_loadu_si512(p_s1.add(i + 32) as *const __m512i)),
-                _mm512_loadu_si512(p_s2.add(i + 32) as *const __m512i),
-            );
-            _mm512_storeu_si512(
-                d.add(i) as *mut __m512i,
-                _mm512_add_epi16(r0, _mm512_loadu_si512(p_add.add(i) as *const __m512i)),
-            );
-            _mm512_storeu_si512(
-                d.add(i + 32) as *mut __m512i,
-                _mm512_add_epi16(r1, _mm512_loadu_si512(p_add.add(i + 32) as *const __m512i)),
-            );
+            macro_rules! step {
+                ($off:expr) => {
+                    let v = _mm512_loadu_si512(s.add(i + $off) as *const __m512i);
+                    let r = _mm512_sub_epi16(
+                        _mm512_sub_epi16(v, _mm512_loadu_si512(p_s1.add(i + $off) as *const __m512i)),
+                        _mm512_loadu_si512(p_s2.add(i + $off) as *const __m512i),
+                    );
+                    _mm512_storeu_si512(
+                        d.add(i + $off) as *mut __m512i,
+                        _mm512_add_epi16(r, _mm512_loadu_si512(p_add.add(i + $off) as *const __m512i)),
+                    );
+                };
+            }
+            step!(0);
+            step!(32);
+            step!(64);
+            step!(96);
         }
-        i += 64;
+        i += 128;
     }
 }
 
@@ -512,7 +514,7 @@ fn sc_apply_multi(
     hl: usize,
 ) {
     use std::arch::x86_64::*;
-    debug_assert!(hl % 64 == 0);
+    debug_assert!(hl % 128 == 0);
     let base = l0w.as_ptr();
     let s = src.as_ptr();
     let d = dst.as_mut_ptr();
@@ -521,20 +523,28 @@ fn sc_apply_multi(
         unsafe {
             let mut a0 = _mm512_loadu_si512(s.add(i) as *const __m512i);
             let mut a1 = _mm512_loadu_si512(s.add(i + 32) as *const __m512i);
+            let mut a2 = _mm512_loadu_si512(s.add(i + 64) as *const __m512i);
+            let mut a3 = _mm512_loadu_si512(s.add(i + 96) as *const __m512i);
             for &idx in subs {
-                let r = base.add(idx * hl);
-                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
-                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+                let r = base.add(idx * hl + i);
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
             }
             for &idx in adds {
-                let r = base.add(idx * hl);
-                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
-                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+                let r = base.add(idx * hl + i);
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
             }
             _mm512_storeu_si512(d.add(i) as *mut __m512i, a0);
             _mm512_storeu_si512(d.add(i + 32) as *mut __m512i, a1);
+            _mm512_storeu_si512(d.add(i + 64) as *mut __m512i, a2);
+            _mm512_storeu_si512(d.add(i + 96) as *mut __m512i, a3);
         }
-        i += 64;
+        i += 128;
     }
 }
 
@@ -664,7 +674,7 @@ fn sc_update_inplace_and_copy(
     hl: usize,
 ) {
     use std::arch::aarch64::*;
-    debug_assert!(hl % 32 == 0);
+    debug_assert!(hl % 64 == 0);
     let base = l0w.as_ptr();
     let d1 = acc.as_mut_ptr();
     let d2 = out.as_mut_ptr();
@@ -675,30 +685,50 @@ fn sc_update_inplace_and_copy(
             let mut a1 = vld1q_s16(d1.add(i + 8));
             let mut a2 = vld1q_s16(d1.add(i + 16));
             let mut a3 = vld1q_s16(d1.add(i + 24));
+            let mut a4 = vld1q_s16(d1.add(i + 32));
+            let mut a5 = vld1q_s16(d1.add(i + 40));
+            let mut a6 = vld1q_s16(d1.add(i + 48));
+            let mut a7 = vld1q_s16(d1.add(i + 56));
             for &idx in subs {
-                let r = base.add(idx * hl);
-                a0 = vsubq_s16(a0, vld1q_s16(r.add(i)));
-                a1 = vsubq_s16(a1, vld1q_s16(r.add(i + 8)));
-                a2 = vsubq_s16(a2, vld1q_s16(r.add(i + 16)));
-                a3 = vsubq_s16(a3, vld1q_s16(r.add(i + 24)));
+                let r = base.add(idx * hl + i);
+                a0 = vsubq_s16(a0, vld1q_s16(r));
+                a1 = vsubq_s16(a1, vld1q_s16(r.add(8)));
+                a2 = vsubq_s16(a2, vld1q_s16(r.add(16)));
+                a3 = vsubq_s16(a3, vld1q_s16(r.add(24)));
+                a4 = vsubq_s16(a4, vld1q_s16(r.add(32)));
+                a5 = vsubq_s16(a5, vld1q_s16(r.add(40)));
+                a6 = vsubq_s16(a6, vld1q_s16(r.add(48)));
+                a7 = vsubq_s16(a7, vld1q_s16(r.add(56)));
             }
             for &idx in adds {
-                let r = base.add(idx * hl);
-                a0 = vaddq_s16(a0, vld1q_s16(r.add(i)));
-                a1 = vaddq_s16(a1, vld1q_s16(r.add(i + 8)));
-                a2 = vaddq_s16(a2, vld1q_s16(r.add(i + 16)));
-                a3 = vaddq_s16(a3, vld1q_s16(r.add(i + 24)));
+                let r = base.add(idx * hl + i);
+                a0 = vaddq_s16(a0, vld1q_s16(r));
+                a1 = vaddq_s16(a1, vld1q_s16(r.add(8)));
+                a2 = vaddq_s16(a2, vld1q_s16(r.add(16)));
+                a3 = vaddq_s16(a3, vld1q_s16(r.add(24)));
+                a4 = vaddq_s16(a4, vld1q_s16(r.add(32)));
+                a5 = vaddq_s16(a5, vld1q_s16(r.add(40)));
+                a6 = vaddq_s16(a6, vld1q_s16(r.add(48)));
+                a7 = vaddq_s16(a7, vld1q_s16(r.add(56)));
             }
             vst1q_s16(d1.add(i), a0);
             vst1q_s16(d1.add(i + 8), a1);
             vst1q_s16(d1.add(i + 16), a2);
             vst1q_s16(d1.add(i + 24), a3);
+            vst1q_s16(d1.add(i + 32), a4);
+            vst1q_s16(d1.add(i + 40), a5);
+            vst1q_s16(d1.add(i + 48), a6);
+            vst1q_s16(d1.add(i + 56), a7);
             vst1q_s16(d2.add(i), a0);
             vst1q_s16(d2.add(i + 8), a1);
             vst1q_s16(d2.add(i + 16), a2);
             vst1q_s16(d2.add(i + 24), a3);
+            vst1q_s16(d2.add(i + 32), a4);
+            vst1q_s16(d2.add(i + 40), a5);
+            vst1q_s16(d2.add(i + 48), a6);
+            vst1q_s16(d2.add(i + 56), a7);
         }
-        i += 32;
+        i += 64;
     }
 }
 
@@ -713,7 +743,7 @@ fn sc_update_inplace_and_copy(
     hl: usize,
 ) {
     use std::arch::x86_64::*;
-    debug_assert!(hl % 64 == 0);
+    debug_assert!(hl % 128 == 0);
     let base = l0w.as_ptr();
     let d1 = acc.as_mut_ptr();
     let d2 = out.as_mut_ptr();
@@ -722,22 +752,32 @@ fn sc_update_inplace_and_copy(
         unsafe {
             let mut a0 = _mm512_loadu_si512(d1.add(i) as *const __m512i);
             let mut a1 = _mm512_loadu_si512(d1.add(i + 32) as *const __m512i);
+            let mut a2 = _mm512_loadu_si512(d1.add(i + 64) as *const __m512i);
+            let mut a3 = _mm512_loadu_si512(d1.add(i + 96) as *const __m512i);
             for &idx in subs {
-                let r = base.add(idx * hl);
-                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
-                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+                let r = base.add(idx * hl + i);
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
             }
             for &idx in adds {
-                let r = base.add(idx * hl);
-                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r.add(i) as *const __m512i));
-                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(i + 32) as *const __m512i));
+                let r = base.add(idx * hl + i);
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
             }
             _mm512_storeu_si512(d1.add(i) as *mut __m512i, a0);
             _mm512_storeu_si512(d1.add(i + 32) as *mut __m512i, a1);
+            _mm512_storeu_si512(d1.add(i + 64) as *mut __m512i, a2);
+            _mm512_storeu_si512(d1.add(i + 96) as *mut __m512i, a3);
             _mm512_storeu_si512(d2.add(i) as *mut __m512i, a0);
             _mm512_storeu_si512(d2.add(i + 32) as *mut __m512i, a1);
+            _mm512_storeu_si512(d2.add(i + 64) as *mut __m512i, a2);
+            _mm512_storeu_si512(d2.add(i + 96) as *mut __m512i, a3);
         }
-        i += 64;
+        i += 128;
     }
 }
 
@@ -839,6 +879,340 @@ fn sc_update_inplace_and_copy(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn sc_update_inplace_copy_dot_fast(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    w: &[i16],
+    hl: usize,
+) -> i32 {
+    use std::arch::aarch64::*;
+    debug_assert!(out.len() >= hl && w.len() >= hl && hl % 32 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = vdupq_n_s16(0);
+        let v255 = vdupq_n_s16(QA as i16);
+        let mut s0 = vdupq_n_s32(0);
+        let mut s1 = vdupq_n_s32(0);
+        let mut s2 = vdupq_n_s32(0);
+        let mut s3 = vdupq_n_s32(0);
+        let mut s4 = vdupq_n_s32(0);
+        let mut s5 = vdupq_n_s32(0);
+        let mut s6 = vdupq_n_s32(0);
+        let mut s7 = vdupq_n_s32(0);
+        let mut i = 0usize;
+        while i < hl {
+            let mut a0 = vld1q_s16(d1.add(i));
+            let mut a1 = vld1q_s16(d1.add(i + 8));
+            let mut a2 = vld1q_s16(d1.add(i + 16));
+            let mut a3 = vld1q_s16(d1.add(i + 24));
+            for &idx in subs {
+                let r = base.add(idx * hl + i);
+                a0 = vsubq_s16(a0, vld1q_s16(r));
+                a1 = vsubq_s16(a1, vld1q_s16(r.add(8)));
+                a2 = vsubq_s16(a2, vld1q_s16(r.add(16)));
+                a3 = vsubq_s16(a3, vld1q_s16(r.add(24)));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl + i);
+                a0 = vaddq_s16(a0, vld1q_s16(r));
+                a1 = vaddq_s16(a1, vld1q_s16(r.add(8)));
+                a2 = vaddq_s16(a2, vld1q_s16(r.add(16)));
+                a3 = vaddq_s16(a3, vld1q_s16(r.add(24)));
+            }
+            vst1q_s16(d1.add(i), a0);
+            vst1q_s16(d1.add(i + 8), a1);
+            vst1q_s16(d1.add(i + 16), a2);
+            vst1q_s16(d1.add(i + 24), a3);
+            vst1q_s16(d2.add(i), a0);
+            vst1q_s16(d2.add(i + 8), a1);
+            vst1q_s16(d2.add(i + 16), a2);
+            vst1q_s16(d2.add(i + 24), a3);
+
+            let v0 = vminq_s16(vmaxq_s16(a0, zero), v255);
+            let vw0 = vmulq_s16(v0, vld1q_s16(wp.add(i)));
+            s0 = vmlal_s16(s0, vget_low_s16(vw0), vget_low_s16(v0));
+            s1 = vmlal_high_s16(s1, vw0, v0);
+
+            let v1 = vminq_s16(vmaxq_s16(a1, zero), v255);
+            let vw1 = vmulq_s16(v1, vld1q_s16(wp.add(i + 8)));
+            s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
+            s3 = vmlal_high_s16(s3, vw1, v1);
+
+            let v2 = vminq_s16(vmaxq_s16(a2, zero), v255);
+            let vw2 = vmulq_s16(v2, vld1q_s16(wp.add(i + 16)));
+            s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
+            s5 = vmlal_high_s16(s5, vw2, v2);
+
+            let v3 = vminq_s16(vmaxq_s16(a3, zero), v255);
+            let vw3 = vmulq_s16(v3, vld1q_s16(wp.add(i + 24)));
+            s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
+            s7 = vmlal_high_s16(s7, vw3, v3);
+
+            i += 32;
+        }
+        let a = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
+        let b = vaddq_s32(vaddq_s32(s4, s5), vaddq_s32(s6, s7));
+        vaddvq_s32(vaddq_s32(a, b))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline]
+fn sc_update_inplace_copy_dot_fast(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    w: &[i16],
+    hl: usize,
+) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(out.len() >= hl && w.len() >= hl && hl % 128 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let v255 = _mm512_set1_epi16(QA as i16);
+        let mut s0 = _mm512_setzero_si512();
+        let mut s1 = _mm512_setzero_si512();
+        let mut s2 = _mm512_setzero_si512();
+        let mut s3 = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < hl {
+            let mut a0 = _mm512_loadu_si512(d1.add(i) as *const __m512i);
+            let mut a1 = _mm512_loadu_si512(d1.add(i + 32) as *const __m512i);
+            let mut a2 = _mm512_loadu_si512(d1.add(i + 64) as *const __m512i);
+            let mut a3 = _mm512_loadu_si512(d1.add(i + 96) as *const __m512i);
+            for &idx in subs {
+                let r = base.add(idx * hl + i);
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl + i);
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(r as *const __m512i));
+                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(r.add(32) as *const __m512i));
+                a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(r.add(64) as *const __m512i));
+                a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(r.add(96) as *const __m512i));
+            }
+            _mm512_storeu_si512(d1.add(i) as *mut __m512i, a0);
+            _mm512_storeu_si512(d1.add(i + 32) as *mut __m512i, a1);
+            _mm512_storeu_si512(d1.add(i + 64) as *mut __m512i, a2);
+            _mm512_storeu_si512(d1.add(i + 96) as *mut __m512i, a3);
+            _mm512_storeu_si512(d2.add(i) as *mut __m512i, a0);
+            _mm512_storeu_si512(d2.add(i + 32) as *mut __m512i, a1);
+            _mm512_storeu_si512(d2.add(i + 64) as *mut __m512i, a2);
+            _mm512_storeu_si512(d2.add(i + 96) as *mut __m512i, a3);
+
+            let v0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), v255);
+            let vw0 = _mm512_mullo_epi16(v0, _mm512_loadu_si512(wp.add(i) as *const __m512i));
+            s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(vw0, v0));
+
+            let v1 = _mm512_min_epi16(_mm512_max_epi16(a1, zero), v255);
+            let vw1 = _mm512_mullo_epi16(v1, _mm512_loadu_si512(wp.add(i + 32) as *const __m512i));
+            s1 = _mm512_add_epi32(s1, _mm512_madd_epi16(vw1, v1));
+
+            let v2 = _mm512_min_epi16(_mm512_max_epi16(a2, zero), v255);
+            let vw2 = _mm512_mullo_epi16(v2, _mm512_loadu_si512(wp.add(i + 64) as *const __m512i));
+            s2 = _mm512_add_epi32(s2, _mm512_madd_epi16(vw2, v2));
+
+            let v3 = _mm512_min_epi16(_mm512_max_epi16(a3, zero), v255);
+            let vw3 = _mm512_mullo_epi16(v3, _mm512_loadu_si512(wp.add(i + 96) as *const __m512i));
+            s3 = _mm512_add_epi32(s3, _mm512_madd_epi16(vw3, v3));
+
+            i += 128;
+        }
+        hsum512_epi32(_mm512_add_epi32(
+            _mm512_add_epi32(s0, s1),
+            _mm512_add_epi32(s2, s3),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
+#[inline]
+fn sc_update_inplace_copy_dot_fast(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    w: &[i16],
+    hl: usize,
+) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(out.len() >= hl && w.len() >= hl && hl % 64 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let v255 = _mm256_set1_epi16(QA as i16);
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let mut s2 = _mm256_setzero_si256();
+        let mut s3 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        while i < hl {
+            let mut a0 = _mm256_loadu_si256(d1.add(i) as *const __m256i);
+            let mut a1 = _mm256_loadu_si256(d1.add(i + 16) as *const __m256i);
+            let mut a2 = _mm256_loadu_si256(d1.add(i + 32) as *const __m256i);
+            let mut a3 = _mm256_loadu_si256(d1.add(i + 48) as *const __m256i);
+            for &idx in subs {
+                let r = base.add(idx * hl + i);
+                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
+                a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
+                a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
+                a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl + i);
+                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(r as *const __m256i));
+                a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(r.add(16) as *const __m256i));
+                a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(r.add(32) as *const __m256i));
+                a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(r.add(48) as *const __m256i));
+            }
+            _mm256_storeu_si256(d1.add(i) as *mut __m256i, a0);
+            _mm256_storeu_si256(d1.add(i + 16) as *mut __m256i, a1);
+            _mm256_storeu_si256(d1.add(i + 32) as *mut __m256i, a2);
+            _mm256_storeu_si256(d1.add(i + 48) as *mut __m256i, a3);
+            _mm256_storeu_si256(d2.add(i) as *mut __m256i, a0);
+            _mm256_storeu_si256(d2.add(i + 16) as *mut __m256i, a1);
+            _mm256_storeu_si256(d2.add(i + 32) as *mut __m256i, a2);
+            _mm256_storeu_si256(d2.add(i + 48) as *mut __m256i, a3);
+
+            let v0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), v255);
+            let vw0 = _mm256_mullo_epi16(v0, _mm256_loadu_si256(wp.add(i) as *const __m256i));
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vw0, v0));
+
+            let v1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), v255);
+            let vw1 = _mm256_mullo_epi16(v1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vw1, v1));
+
+            let v2 = _mm256_min_epi16(_mm256_max_epi16(a2, zero), v255);
+            let vw2 = _mm256_mullo_epi16(v2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i));
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vw2, v2));
+
+            let v3 = _mm256_min_epi16(_mm256_max_epi16(a3, zero), v255);
+            let vw3 = _mm256_mullo_epi16(v3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i));
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vw3, v3));
+
+            i += 64;
+        }
+        hsum256_epi32(_mm256_add_epi32(
+            _mm256_add_epi32(s0, s1),
+            _mm256_add_epi32(s2, s3),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(target_feature = "avx512bw")))]
+#[inline]
+fn sc_update_inplace_copy_dot_fast(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    w: &[i16],
+    hl: usize,
+) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert!(out.len() >= hl && w.len() >= hl && hl % 32 == 0);
+    let base = l0w.as_ptr();
+    let d1 = acc.as_mut_ptr();
+    let d2 = out.as_mut_ptr();
+    let wp = w.as_ptr();
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let v255 = _mm_set1_epi16(QA as i16);
+        let mut s0 = _mm_setzero_si128();
+        let mut s1 = _mm_setzero_si128();
+        let mut s2 = _mm_setzero_si128();
+        let mut s3 = _mm_setzero_si128();
+        let mut i = 0usize;
+        while i < hl {
+            let mut a0 = _mm_loadu_si128(d1.add(i) as *const __m128i);
+            let mut a1 = _mm_loadu_si128(d1.add(i + 8) as *const __m128i);
+            let mut a2 = _mm_loadu_si128(d1.add(i + 16) as *const __m128i);
+            let mut a3 = _mm_loadu_si128(d1.add(i + 24) as *const __m128i);
+            for &idx in subs {
+                let r = base.add(idx * hl + i);
+                a0 = _mm_sub_epi16(a0, _mm_loadu_si128(r as *const __m128i));
+                a1 = _mm_sub_epi16(a1, _mm_loadu_si128(r.add(8) as *const __m128i));
+                a2 = _mm_sub_epi16(a2, _mm_loadu_si128(r.add(16) as *const __m128i));
+                a3 = _mm_sub_epi16(a3, _mm_loadu_si128(r.add(24) as *const __m128i));
+            }
+            for &idx in adds {
+                let r = base.add(idx * hl + i);
+                a0 = _mm_add_epi16(a0, _mm_loadu_si128(r as *const __m128i));
+                a1 = _mm_add_epi16(a1, _mm_loadu_si128(r.add(8) as *const __m128i));
+                a2 = _mm_add_epi16(a2, _mm_loadu_si128(r.add(16) as *const __m128i));
+                a3 = _mm_add_epi16(a3, _mm_loadu_si128(r.add(24) as *const __m128i));
+            }
+            _mm_storeu_si128(d1.add(i) as *mut __m128i, a0);
+            _mm_storeu_si128(d1.add(i + 8) as *mut __m128i, a1);
+            _mm_storeu_si128(d1.add(i + 16) as *mut __m128i, a2);
+            _mm_storeu_si128(d1.add(i + 24) as *mut __m128i, a3);
+            _mm_storeu_si128(d2.add(i) as *mut __m128i, a0);
+            _mm_storeu_si128(d2.add(i + 8) as *mut __m128i, a1);
+            _mm_storeu_si128(d2.add(i + 16) as *mut __m128i, a2);
+            _mm_storeu_si128(d2.add(i + 24) as *mut __m128i, a3);
+
+            let v0 = _mm_min_epi16(_mm_max_epi16(a0, zero), v255);
+            let vw0 = _mm_mullo_epi16(v0, _mm_loadu_si128(wp.add(i) as *const __m128i));
+            s0 = _mm_add_epi32(s0, _mm_madd_epi16(vw0, v0));
+
+            let v1 = _mm_min_epi16(_mm_max_epi16(a1, zero), v255);
+            let vw1 = _mm_mullo_epi16(v1, _mm_loadu_si128(wp.add(i + 8) as *const __m128i));
+            s1 = _mm_add_epi32(s1, _mm_madd_epi16(vw1, v1));
+
+            let v2 = _mm_min_epi16(_mm_max_epi16(a2, zero), v255);
+            let vw2 = _mm_mullo_epi16(v2, _mm_loadu_si128(wp.add(i + 16) as *const __m128i));
+            s2 = _mm_add_epi32(s2, _mm_madd_epi16(vw2, v2));
+
+            let v3 = _mm_min_epi16(_mm_max_epi16(a3, zero), v255);
+            let vw3 = _mm_mullo_epi16(v3, _mm_loadu_si128(wp.add(i + 24) as *const __m128i));
+            s3 = _mm_add_epi32(s3, _mm_madd_epi16(vw3, v3));
+
+            i += 32;
+        }
+        hsum128_epi32(_mm_add_epi32(
+            _mm_add_epi32(s0, s1),
+            _mm_add_epi32(s2, s3),
+        ))
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+fn sc_update_inplace_copy_dot_fast(
+    acc: &mut [i16; MAX_HL],
+    out: &mut [i16],
+    l0w: &[i16],
+    subs: &[usize],
+    adds: &[usize],
+    w: &[i16],
+    hl: usize,
+) -> i32 {
+    sc_update_inplace_and_copy(acc, out, l0w, subs, adds, hl);
+    sc_dot_screlu_fast(out, w, hl)
+}
+
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 fn sc_update_inplace_and_copy(
@@ -872,7 +1246,7 @@ fn sc_update_inplace_and_copy(
 #[inline]
 fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
     use std::arch::aarch64::*;
-    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 16 == 0);
+    debug_assert!(acc.len() >= hl && w.len() >= hl && hl % 32 == 0);
     let ap = acc.as_ptr();
     let wp = w.as_ptr();
     unsafe {
@@ -882,6 +1256,10 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
         let mut s1 = vdupq_n_s32(0);
         let mut s2 = vdupq_n_s32(0);
         let mut s3 = vdupq_n_s32(0);
+        let mut s4 = vdupq_n_s32(0);
+        let mut s5 = vdupq_n_s32(0);
+        let mut s6 = vdupq_n_s32(0);
+        let mut s7 = vdupq_n_s32(0);
         let mut i = 0usize;
         while i < hl {
             let v0 = vminq_s16(vmaxq_s16(vld1q_s16(ap.add(i)), zero), v255);
@@ -894,9 +1272,21 @@ fn sc_dot_screlu_fast(acc: &[i16], w: &[i16], hl: usize) -> i32 {
             s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
             s3 = vmlal_high_s16(s3, vw1, v1);
 
-            i += 16;
+            let v2 = vminq_s16(vmaxq_s16(vld1q_s16(ap.add(i + 16)), zero), v255);
+            let vw2 = vmulq_s16(v2, vld1q_s16(wp.add(i + 16)));
+            s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
+            s5 = vmlal_high_s16(s5, vw2, v2);
+
+            let v3 = vminq_s16(vmaxq_s16(vld1q_s16(ap.add(i + 24)), zero), v255);
+            let vw3 = vmulq_s16(v3, vld1q_s16(wp.add(i + 24)));
+            s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
+            s7 = vmlal_high_s16(s7, vw3, v3);
+
+            i += 32;
         }
-        vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)))
+        let a = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
+        let b = vaddq_s32(vaddq_s32(s4, s5), vaddq_s32(s6, s7));
+        vaddvq_s32(vaddq_s32(a, b))
     }
 }
 
@@ -1183,7 +1573,7 @@ fn sc_copy_sub_add_dot_fast(
     hl: usize,
 ) -> i32 {
     use std::arch::aarch64::*;
-    debug_assert!(dst.len() >= hl && src.len() >= hl && w.len() >= hl && hl % 16 == 0);
+    debug_assert!(dst.len() >= hl && src.len() >= hl && w.len() >= hl && hl % 32 == 0);
     let d = dst.as_mut_ptr();
     let s = src.as_ptr();
     let p_sub = sub.as_ptr();
@@ -1196,6 +1586,10 @@ fn sc_copy_sub_add_dot_fast(
         let mut s1 = vdupq_n_s32(0);
         let mut s2 = vdupq_n_s32(0);
         let mut s3 = vdupq_n_s32(0);
+        let mut s4 = vdupq_n_s32(0);
+        let mut s5 = vdupq_n_s32(0);
+        let mut s6 = vdupq_n_s32(0);
+        let mut s7 = vdupq_n_s32(0);
         let mut i = 0usize;
         while i < hl {
             let a0 = vaddq_s16(vsubq_s16(vld1q_s16(s.add(i)), vld1q_s16(p_sub.add(i))), vld1q_s16(p_add.add(i)));
@@ -1212,9 +1606,25 @@ fn sc_copy_sub_add_dot_fast(
             s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
             s3 = vmlal_high_s16(s3, vw1, v1);
 
-            i += 16;
+            let a2 = vaddq_s16(vsubq_s16(vld1q_s16(s.add(i + 16)), vld1q_s16(p_sub.add(i + 16))), vld1q_s16(p_add.add(i + 16)));
+            vst1q_s16(d.add(i + 16), a2);
+            let v2 = vminq_s16(vmaxq_s16(a2, zero), v255);
+            let vw2 = vmulq_s16(v2, vld1q_s16(wp.add(i + 16)));
+            s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
+            s5 = vmlal_high_s16(s5, vw2, v2);
+
+            let a3 = vaddq_s16(vsubq_s16(vld1q_s16(s.add(i + 24)), vld1q_s16(p_sub.add(i + 24))), vld1q_s16(p_add.add(i + 24)));
+            vst1q_s16(d.add(i + 24), a3);
+            let v3 = vminq_s16(vmaxq_s16(a3, zero), v255);
+            let vw3 = vmulq_s16(v3, vld1q_s16(wp.add(i + 24)));
+            s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
+            s7 = vmlal_high_s16(s7, vw3, v3);
+
+            i += 32;
         }
-        vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)))
+        let a = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
+        let b = vaddq_s32(vaddq_s32(s4, s5), vaddq_s32(s6, s7));
+        vaddvq_s32(vaddq_s32(a, b))
     }
 }
 
@@ -1412,7 +1822,7 @@ fn sc_copy_sub2_add_dot_fast(
     hl: usize,
 ) -> i32 {
     use std::arch::aarch64::*;
-    debug_assert!(dst.len() >= hl && src.len() >= hl && w.len() >= hl && hl % 16 == 0);
+    debug_assert!(dst.len() >= hl && src.len() >= hl && w.len() >= hl && hl % 32 == 0);
     let d = dst.as_mut_ptr();
     let s = src.as_ptr();
     let p_s1 = sub1.as_ptr();
@@ -1426,6 +1836,10 @@ fn sc_copy_sub2_add_dot_fast(
         let mut s1 = vdupq_n_s32(0);
         let mut s2 = vdupq_n_s32(0);
         let mut s3 = vdupq_n_s32(0);
+        let mut s4 = vdupq_n_s32(0);
+        let mut s5 = vdupq_n_s32(0);
+        let mut s6 = vdupq_n_s32(0);
+        let mut s7 = vdupq_n_s32(0);
         let mut i = 0usize;
         while i < hl {
             let a0 = vaddq_s16(
@@ -1448,9 +1862,31 @@ fn sc_copy_sub2_add_dot_fast(
             s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
             s3 = vmlal_high_s16(s3, vw1, v1);
 
-            i += 16;
+            let a2 = vaddq_s16(
+                vsubq_s16(vsubq_s16(vld1q_s16(s.add(i + 16)), vld1q_s16(p_s1.add(i + 16))), vld1q_s16(p_s2.add(i + 16))),
+                vld1q_s16(p_add.add(i + 16)),
+            );
+            vst1q_s16(d.add(i + 16), a2);
+            let v2 = vminq_s16(vmaxq_s16(a2, zero), v255);
+            let vw2 = vmulq_s16(v2, vld1q_s16(wp.add(i + 16)));
+            s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
+            s5 = vmlal_high_s16(s5, vw2, v2);
+
+            let a3 = vaddq_s16(
+                vsubq_s16(vsubq_s16(vld1q_s16(s.add(i + 24)), vld1q_s16(p_s1.add(i + 24))), vld1q_s16(p_s2.add(i + 24))),
+                vld1q_s16(p_add.add(i + 24)),
+            );
+            vst1q_s16(d.add(i + 24), a3);
+            let v3 = vminq_s16(vmaxq_s16(a3, zero), v255);
+            let vw3 = vmulq_s16(v3, vld1q_s16(wp.add(i + 24)));
+            s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
+            s7 = vmlal_high_s16(s7, vw3, v3);
+
+            i += 32;
         }
-        vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)))
+        let a = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
+        let b = vaddq_s32(vaddq_s32(s4, s5), vaddq_s32(s6, s7));
+        vaddvq_s32(vaddq_s32(a, b))
     }
 }
 
@@ -1724,7 +2160,7 @@ pub struct ScreluNet {
     l0b: [i16; MAX_HL],
     l0w: Vec<Align64>, // INPUT_SIZE * hl (64-byte aligned)
     l1w: Vec<Align64>, // OUTPUT_BUCKETS * 2 * hl (64-byte aligned)
-    hl: usize,         // 768, 1024, or 1536
+    hl: usize,         // 768, 1024, 1536, or 2048
     l1b: [i16; OUTPUT_BUCKETS],
     /// True when every `l1w` weight satisfies `|w| <= 128`, enabling the
     /// 2x faster overflow-free `vmulq_s16` + `vmlal_s16` / `_mm*_madd_epi16` path.
@@ -1738,6 +2174,8 @@ fn detect_hl(len: u64) -> Option<usize> {
         Some(1024)
     } else if len == NET_1536_UNPADDED as u64 || len == NET_1536_PADDED as u64 {
         Some(1536)
+    } else if len == NET_2048_UNPADDED as u64 || len == NET_2048_PADDED as u64 {
+        Some(2048)
     } else {
         None
     }
@@ -1747,14 +2185,16 @@ impl ScreluNet {
     pub fn from_bytes(bytes: &[u8]) -> Result<ScreluNet, String> {
         let Some(hl) = detect_hl(bytes.len() as u64) else {
             return Err(format!(
-                "screlu: unexpected file size {} (want 768: {}/{}, 1024: {}/{}, or 1536: {}/{})",
+                "screlu: unexpected file size {} (want 768: {}/{}, 1024: {}/{}, 1536: {}/{}, or 2048: {}/{})",
                 bytes.len(),
                 NET_768_UNPADDED,
                 NET_768_PADDED,
                 NET_1024_UNPADDED,
                 NET_1024_PADDED,
                 NET_1536_UNPADDED,
-                NET_1536_PADDED
+                NET_1536_PADDED,
+                NET_2048_UNPADDED,
+                NET_2048_PADDED
             ));
         };
         let mut off = 0usize;
@@ -1881,6 +2321,66 @@ impl ScreluNet {
                 &adds[..n_add],
                 hl,
             );
+        }
+    }
+
+    fn refresh_finny_dot_fast(
+        &self,
+        bb: &[Bitboard; 12],
+        ksq: u8,
+        persp: usize,
+        gen: u64,
+        finny: &mut ScreluFinny,
+        out: &mut [i16],
+        w: &[i16],
+    ) -> i32 {
+        let hl = self.hl;
+        let mirror = Self::mirror_bit(ksq);
+        let bucket = Self::bucket_of(persp, ksq);
+        let slot = (persp * 2 + mirror) * INPUT_BUCKETS + bucket;
+        let fe = &mut finny.entries[slot];
+        if fe.generation != gen {
+            fe.acc[..hl].copy_from_slice(&self.l0b[..hl]);
+            fe.bb = [0; 12];
+            fe.generation = gen;
+        }
+        let mut subs = [0usize; 64];
+        let mut n_sub = 0usize;
+        let mut adds = [0usize; 64];
+        let mut n_add = 0usize;
+        for pc in 0..12u8 {
+            let old = fe.bb[pc as usize];
+            let cur = bb[pc as usize];
+            if old == cur {
+                continue;
+            }
+            let mut rem = old & !cur;
+            while rem != 0 {
+                let s = pop_lsb(&mut rem);
+                subs[n_sub] = Self::feature(pc, s, ksq, persp);
+                n_sub += 1;
+            }
+            let mut add = cur & !old;
+            while add != 0 {
+                let s = pop_lsb(&mut add);
+                adds[n_add] = Self::feature(pc, s, ksq, persp);
+                n_add += 1;
+            }
+            fe.bb[pc as usize] = cur;
+        }
+        if n_sub == 0 && n_add == 0 {
+            out[..hl].copy_from_slice(&fe.acc[..hl]);
+            sc_dot_screlu_fast(&fe.acc, w, hl)
+        } else {
+            sc_update_inplace_copy_dot_fast(
+                &mut fe.acc,
+                out,
+                as_i16_slice(&self.l0w),
+                &subs[..n_sub],
+                &adds[..n_add],
+                w,
+                hl,
+            )
         }
     }
 
@@ -2061,88 +2561,123 @@ impl ScreluNet {
     pub fn ensure_and_evaluate(
         &self,
         pos: &mut Position,
-        finny: Option<&mut ScreluFinny>,
+        mut finny: Option<&mut ScreluFinny>,
     ) -> i32 {
         let ply = pos.history.len();
         if self.fast_l1 && ply > 0 {
             let gen = GENERATION.load(Ordering::Relaxed);
-            if !Self::valid_entry(&pos.nnue_stack[ply], gen)
-                && Self::valid_entry(&pos.nnue_stack[ply - 1], gen)
-            {
+            if !Self::valid_entry(&pos.nnue_stack[ply], gen) {
                 let d = pos.nnue_dirty[ply];
-                let is_quiet = d.n == 2 && !d.changes[0].2 && d.changes[1].2;
-                let is_cap = d.n == 3 && !d.changes[0].2 && !d.changes[1].2 && d.changes[2].2;
-                if is_quiet || is_cap {
-                    let king_sq = pos.king_sq;
-                    let anc_king_sq = pos.nnue_stack[ply - 1].king_sq;
-                    let r0 = !d.king_moved[0]
-                        || (Self::mirror_bit(anc_king_sq[0]) == Self::mirror_bit(king_sq[0])
-                            && Self::bucket_of(0, anc_king_sq[0])
-                                == Self::bucket_of(0, king_sq[0]));
-                    let r1 = !d.king_moved[1]
-                        || (Self::mirror_bit(anc_king_sq[1]) == Self::mirror_bit(king_sq[1])
-                            && Self::bucket_of(1, anc_king_sq[1])
-                                == Self::bucket_of(1, king_sq[1]));
-                    if r0 && r1 {
-                        let hl = self.hl;
-                        let pieces = pos.occ[2].count_ones() as usize;
-                        let bucket = (pieces.saturating_sub(2) / 4).min(OUTPUT_BUCKETS - 1);
-                        let stm = pos.stm.idx();
-                        let w_off = bucket * 2 * hl;
-                        let l1w = as_i16_slice(&self.l1w);
-                        let w_stm = &l1w[w_off..w_off + hl];
-                        let w_ntm = &l1w[w_off + hl..w_off + 2 * hl];
-                        let l0w = as_i16_slice(&self.l0w);
+                // Null move: zero features changed — evaluate straight from
+                // ply - 1 without copying the 6-8 KB accumulator.
+                if d.n == 0
+                    && !d.king_moved[0]
+                    && !d.king_moved[1]
+                    && Self::valid_entry(&pos.nnue_stack[ply - 1], gen)
+                {
+                    return self.evaluate_entry(&pos.nnue_stack[ply - 1], pos);
+                }
 
-                        let (head, tail) = pos.nnue_stack.split_at_mut(ply);
-                        let src = &head[ply - 1];
-                        let entry = &mut tail[0];
-                        let mut sum = 0i32;
+                // Find immediate valid ancestor (either ply - 1, or ply - 2
+                // across a zero-copy null move at ply - 1).
+                let src_ply = if Self::valid_entry(&pos.nnue_stack[ply - 1], gen) {
+                    Some(ply - 1)
+                } else if ply >= 2
+                    && pos.nnue_dirty[ply - 1].n == 0
+                    && !pos.nnue_dirty[ply - 1].king_moved[0]
+                    && !pos.nnue_dirty[ply - 1].king_moved[1]
+                    && Self::valid_entry(&pos.nnue_stack[ply - 2], gen)
+                {
+                    Some(ply - 2)
+                } else {
+                    None
+                };
 
-                        if is_quiet {
+                if let Some(sp) = src_ply {
+                    let is_quiet = d.n == 2 && !d.changes[0].2 && d.changes[1].2;
+                    let is_cap = d.n == 3 && !d.changes[0].2 && !d.changes[1].2 && d.changes[2].2;
+                    if is_quiet || is_cap {
+                        let king_sq = pos.king_sq;
+                        let anc_king_sq = pos.nnue_stack[sp].king_sq;
+                        let r0 = !d.king_moved[0]
+                            || (Self::mirror_bit(anc_king_sq[0]) == Self::mirror_bit(king_sq[0])
+                                && Self::bucket_of(0, anc_king_sq[0])
+                                    == Self::bucket_of(0, king_sq[0]));
+                        let r1 = !d.king_moved[1]
+                            || (Self::mirror_bit(anc_king_sq[1]) == Self::mirror_bit(king_sq[1])
+                                && Self::bucket_of(1, anc_king_sq[1])
+                                    == Self::bucket_of(1, king_sq[1]));
+                        if (r0 && r1) || finny.is_some() {
+                            let hl = self.hl;
+                            let pieces = pos.occ[2].count_ones() as usize;
+                            let bucket = (pieces.saturating_sub(2) / 4).min(OUTPUT_BUCKETS - 1);
+                            let stm = pos.stm.idx();
+                            let w_off = bucket * 2 * hl;
+                            let l1w = as_i16_slice(&self.l1w);
+                            let w_stm = &l1w[w_off..w_off + hl];
+                            let w_ntm = &l1w[w_off + hl..w_off + 2 * hl];
+                            let l0w = as_i16_slice(&self.l0w);
+                            let bb = pos.bb;
+                            let reuse = [r0, r1];
+
+                            let (head, tail) = pos.nnue_stack.split_at_mut(ply);
+                            let src = &head[sp];
+                            let entry = &mut tail[0];
+                            let mut sum = 0i32;
+
                             for persp in 0..2 {
                                 let ksq = king_sq[persp];
-                                let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
-                                let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
                                 let w = if persp == stm { w_stm } else { w_ntm };
-                                sum += sc_copy_sub_add_dot_fast(
-                                    &mut entry.acc[persp],
-                                    &src.acc[persp],
-                                    &l0w[i0 * hl..(i0 + 1) * hl],
-                                    &l0w[i1 * hl..(i1 + 1) * hl],
-                                    w,
-                                    hl,
-                                );
+                                if reuse[persp] {
+                                    if is_quiet {
+                                        let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
+                                        let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
+                                        sum += sc_copy_sub_add_dot_fast(
+                                            &mut entry.acc[persp],
+                                            &src.acc[persp],
+                                            &l0w[i0 * hl..(i0 + 1) * hl],
+                                            &l0w[i1 * hl..(i1 + 1) * hl],
+                                            w,
+                                            hl,
+                                        );
+                                    } else {
+                                        let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
+                                        let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
+                                        let i2 = Self::feature(d.changes[2].0, d.changes[2].1, ksq, persp);
+                                        sum += sc_copy_sub2_add_dot_fast(
+                                            &mut entry.acc[persp],
+                                            &src.acc[persp],
+                                            &l0w[i0 * hl..(i0 + 1) * hl],
+                                            &l0w[i1 * hl..(i1 + 1) * hl],
+                                            &l0w[i2 * hl..(i2 + 1) * hl],
+                                            w,
+                                            hl,
+                                        );
+                                    }
+                                } else {
+                                    let ft = finny.as_deref_mut().unwrap();
+                                    sum += self.refresh_finny_dot_fast(
+                                        &bb,
+                                        ksq,
+                                        persp,
+                                        gen,
+                                        ft,
+                                        &mut entry.acc[persp],
+                                        w,
+                                    );
+                                }
                                 entry.king_sq[persp] = ksq;
                             }
-                        } else {
-                            for persp in 0..2 {
-                                let ksq = king_sq[persp];
-                                let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
-                                let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
-                                let i2 = Self::feature(d.changes[2].0, d.changes[2].1, ksq, persp);
-                                let w = if persp == stm { w_stm } else { w_ntm };
-                                sum += sc_copy_sub2_add_dot_fast(
-                                    &mut entry.acc[persp],
-                                    &src.acc[persp],
-                                    &l0w[i0 * hl..(i0 + 1) * hl],
-                                    &l0w[i1 * hl..(i1 + 1) * hl],
-                                    &l0w[i2 * hl..(i2 + 1) * hl],
-                                    w,
-                                    hl,
-                                );
-                                entry.king_sq[persp] = ksq;
-                            }
+
+                            entry.generation = gen;
+                            entry.computed = true;
+                            entry.tag = TAG_SCRELU;
+                            entry.net_idx = 0;
+
+                            let total = sum / QA + self.l1b[bucket] as i32;
+                            let scale = SCRELU_SCALE.load(Ordering::Relaxed);
+                            return ((total * scale) / (QA * QB)).clamp(-20_000, 20_000);
                         }
-
-                        entry.generation = gen;
-                        entry.computed = true;
-                        entry.tag = TAG_SCRELU;
-                        entry.net_idx = 0;
-
-                        let total = sum / QA + self.l1b[bucket] as i32;
-                        let scale = SCRELU_SCALE.load(Ordering::Relaxed);
-                        return ((total * scale) / (QA * QB)).clamp(-20_000, 20_000);
                     }
                 }
             }
@@ -2153,12 +2688,11 @@ impl ScreluNet {
     }
 
     #[inline]
-    pub fn evaluate(&self, pos: &Position) -> i32 {
+    fn evaluate_entry(&self, cur: &Accumulator, pos: &Position) -> i32 {
         let hl = self.hl;
         let pieces = pos.occ[2].count_ones() as usize;
         let bucket = (pieces.saturating_sub(2) / 4).min(OUTPUT_BUCKETS - 1);
         let stm = pos.stm.idx();
-        let cur = &pos.nnue_stack[pos.history.len()];
         let w_off = bucket * 2 * hl;
         let l1w = as_i16_slice(&self.l1w);
         let w_stm = &l1w[w_off..w_off + hl];
@@ -2173,6 +2707,11 @@ impl ScreluNet {
         let total = sum / QA + self.l1b[bucket] as i32;
         let scale = SCRELU_SCALE.load(Ordering::Relaxed);
         ((total * scale) / (QA * QB)).clamp(-20_000, 20_000)
+    }
+
+    #[inline]
+    pub fn evaluate(&self, pos: &Position) -> i32 {
+        self.evaluate_entry(&pos.nnue_stack[pos.history.len()], pos)
     }
 }
 
@@ -2221,6 +2760,17 @@ pub fn snapshot() -> Option<Arc<ScreluNet>> {
         return None;
     }
     NET.read().unwrap().as_ref().map(Arc::clone)
+}
+
+/// Diagnostic metadata for the currently loaded SCReLU network:
+/// `(hl_size, fast_l1_active, eval_scale)`.
+pub fn loaded_info() -> Option<(usize, bool, i32)> {
+    if !is_enabled() {
+        return None;
+    }
+    let guard = NET.read().unwrap();
+    let net = guard.as_ref()?;
+    Some((net.hl, net.fast_l1, SCRELU_SCALE.load(Ordering::Relaxed)))
 }
 
 #[inline]
@@ -2326,6 +2876,8 @@ mod tests {
         assert!(is_screlu_size(NET_1024_PADDED as u64));
         assert!(is_screlu_size(NET_1536_UNPADDED as u64));
         assert!(is_screlu_size(NET_1536_PADDED as u64));
+        assert!(is_screlu_size(NET_2048_UNPADDED as u64));
+        assert!(is_screlu_size(NET_2048_PADDED as u64));
     }
 
     #[test]
@@ -2336,6 +2888,8 @@ mod tests {
             (1024, 200, false),
             (1536, 128, true),
             (1536, 200, false),
+            (2048, 128, true),
+            (2048, 200, false),
         ] {
             let net = synthetic_net(hl, max_l1);
             assert_eq!(net.fast_l1, expect_fast);

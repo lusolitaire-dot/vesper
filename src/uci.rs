@@ -3,7 +3,7 @@
 use crate::movegen::MoveList;
 use crate::perft;
 use crate::position::Position;
-use crate::search::{Limits, Searcher, STOP_REQUESTED};
+use crate::search::{Limits, Searcher, PONDERING, STOP_REQUESTED};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -14,6 +14,7 @@ struct Engine {
     hash_mb: usize,
     hash_dirty: bool,
     threads: usize,
+    multi_pv: usize,
     move_overhead_ms: u64,
     search_params: crate::search::SearchParams,
     /// Set while a search is running on the worker thread.
@@ -28,6 +29,7 @@ impl Engine {
             hash_mb: 16,
             hash_dirty: false,
             threads: 1,
+            multi_pv: 1,
             move_overhead_ms: 25,
             search_params: crate::search::SearchParams::default(),
             searching: false,
@@ -84,6 +86,7 @@ impl Engine {
                 "binc" => l.binc = num(i + 1),
                 "movestogo" => l.movestogo = num(i + 1).map(|v| v.max(1) as u32),
                 "infinite" => l.infinite = true,
+                "ponder" => l.ponder = true,
                 _ => {}
             }
             i += 1;
@@ -112,11 +115,7 @@ impl Engine {
         }
 
         let limits = Self::parse_go(toks);
-        // `stop` interrupts the search on the worker thread, so `infinite`
-        // may run without an artificial depth cap.
-        if limits.infinite && limits.depth.is_none() && limits.nodes.is_none() && limits.movetime.is_none() {
-            // Intentionally unbounded: the GUI/user will send `stop`.
-        }
+        PONDERING.store(limits.ponder, Ordering::Release);
         let mut pos = self.pos.clone();
         // Move the real searcher to the worker; it returns through the
         // channel so the TT and history survive into the next search.
@@ -128,7 +127,11 @@ impl Engine {
             .spawn(move || {
                 crate::search::set_high_qos();
                 let (mv, _score) = searcher.search(&mut pos, limits);
-                println!("bestmove {}", mv.to_uci());
+                if let Some(pm) = searcher.best_ponder_move() {
+                    println!("bestmove {} ponder {}", mv.to_uci(), pm.to_uci());
+                } else {
+                    println!("bestmove {}", mv.to_uci());
+                }
                 io::stdout().flush().ok();
                 let _ = tx.send(searcher);
             })
@@ -332,7 +335,10 @@ pub fn run() {
                 println!("id name Vesper 1.1");
                 println!("id author lusolitaire-dot & Antigravity");
                 println!("option name Hash type spin default 16 min 1 max 2048");
-                println!("option name Threads type spin default 1 min 1 max 8");
+                println!("option name Clear Hash type button");
+                println!("option name Threads type spin default 1 min 1 max 64");
+                println!("option name MultiPV type spin default 1 min 1 max 64");
+                println!("option name Ponder type check default false");
                 println!("option name Move Overhead type spin default 25 min 0 max 1000");
                 println!("option name ScreluScale type spin default 160 min 100 max 600");
                 println!("option name UCI_ShowWDL type check default false");
@@ -365,13 +371,42 @@ pub fn run() {
                             }
                         }
                     }
+                } else if toks.len() >= 4
+                    && toks[1] == "name"
+                    && toks[2] == "Clear"
+                    && toks[3] == "Hash"
+                {
+                    if !eng.searching {
+                        if let Some(s) = eng.searcher.as_mut() {
+                            s.new_game();
+                        }
+                    }
+                } else if toks.len() >= 5
+                    && toks[1] == "name"
+                    && toks[2] == "MultiPV"
+                    && toks[3] == "value"
+                {
+                    if let Ok(v) = toks[4].parse::<usize>() {
+                        eng.multi_pv = v.clamp(1, 64);
+                        if !eng.searching {
+                            if let Some(s) = eng.searcher.as_mut() {
+                                s.multi_pv = eng.multi_pv;
+                            }
+                        }
+                    }
+                } else if toks.len() >= 5
+                    && toks[1] == "name"
+                    && toks[2] == "Ponder"
+                    && toks[3] == "value"
+                {
+                    // Ponder is activated per-search via `go ponder` + `ponderhit`.
                 } else if toks.len() >= 5
                     && toks[1] == "name"
                     && toks[2] == "Threads"
                     && toks[3] == "value"
                 {
                     if let Ok(v) = toks[4].parse::<usize>() {
-                        eng.threads = v.clamp(1, 8);
+                        eng.threads = v.clamp(1, 64);
                         if !eng.searching {
                             if let Some(s) = eng.searcher.as_mut() {
                                 s.threads = eng.threads;
@@ -441,6 +476,7 @@ pub fn run() {
             }
             "position" => {
                 while eng.searching {
+                    PONDERING.store(false, Ordering::Release);
                     STOP_REQUESTED.store(true, Ordering::Relaxed);
                     if let Ok(s) = done_rx.recv() {
                         eng.searcher = Some(s);
@@ -456,6 +492,7 @@ pub fn run() {
             }
             "go" => {
                 while eng.searching {
+                    PONDERING.store(false, Ordering::Release);
                     STOP_REQUESTED.store(true, Ordering::Relaxed);
                     if let Ok(s) = done_rx.recv() {
                         eng.searcher = Some(s);
@@ -471,13 +508,18 @@ pub fn run() {
                 }
                 if let Some(s) = eng.searcher.as_mut() {
                     s.threads = eng.threads;
+                    s.multi_pv = eng.multi_pv;
                     s.move_overhead_ms = eng.move_overhead_ms;
                     s.params = eng.search_params;
                 }
                 eng.go(&toks, &done_tx);
             }
+            "ponderhit" => {
+                PONDERING.store(false, Ordering::Release);
+            }
             "bench" => {
                 while eng.searching {
+                    PONDERING.store(false, Ordering::Release);
                     STOP_REQUESTED.store(true, Ordering::Relaxed);
                     if let Ok(s) = done_rx.recv() {
                         eng.searcher = Some(s);
@@ -493,10 +535,22 @@ pub fn run() {
                 }
                 eng.bench();
             }
-            "eval" => println!(
-                "info string static eval {}",
-                crate::eval::evaluate(&mut eng.pos)
-            ),
+            "eval" => {
+                let v = crate::eval::evaluate(&mut eng.pos);
+                let pieces = eng.pos.occ[2].count_ones();
+                let bucket = (pieces.saturating_sub(2) / 4).min(7);
+                if let Some((hl, fast_l1, scale)) = crate::screlu::loaded_info() {
+                    println!(
+                        "info string static eval {} cp (backend=screlu HL={} fast_l1={} scale={} bucket={} pieces={})",
+                        v, hl, fast_l1, scale, bucket, pieces
+                    );
+                } else {
+                    println!(
+                        "info string static eval {} cp (bucket={} pieces={})",
+                        v, bucket, pieces
+                    );
+                }
+            }
             "nnueeval" => match crate::nnue::try_evaluate(&mut eng.pos) {
                 Some(v) => println!("info string nnue {}", v),
                 None => println!("info string nnue none"),
@@ -514,8 +568,12 @@ pub fn run() {
                 Some(v) => println!("info string sf18 {}", v),
                 None => println!("info string sf18 none"),
             },
-            "stop" => STOP_REQUESTED.store(true, Ordering::Relaxed),
+            "stop" => {
+                PONDERING.store(false, Ordering::Release);
+                STOP_REQUESTED.store(true, Ordering::Relaxed);
+            }
             "quit" => {
+                PONDERING.store(false, Ordering::Release);
                 STOP_REQUESTED.store(true, Ordering::Relaxed);
                 break;
             }

@@ -22,7 +22,8 @@ fn search(fen: &str, depth: u32) -> (String, i32, u64) {
 
 #[test]
 fn finds_mate_in_one() {
-    let (mv, score, _) = search("k7/8/8/8/8/8/R7/R6K w - - 0 1", 3);
+    // Legal ladder mate in 1: White Rooks on b7 & a2 vs Black King on h8 -> Ra8#.
+    let (mv, score, _) = search("7k/1R6/8/8/8/8/R7/7K w - - 0 1", 3);
     assert_eq!(mv, "a2a8");
     assert!(score >= MATE_IN_MAX, "score was {}", score);
 }

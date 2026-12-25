@@ -10,7 +10,7 @@ checksum = "e4109bd547a3ce5f12b3ae214761cecd56e452b3dde761f6dd16fbfb12826563"
 
 [[package]]
 name = "tempest"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "nnue-rs",
 ]

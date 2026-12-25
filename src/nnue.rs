@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub const FT_HALF: usize = 1024; // feature transformer half dimensions
-/// Shared per-ply accumulator capacity (supports SF15 1024 and SCReLU up to 1536).
-pub const ACC_MAX: usize = 1536;
+/// Shared per-ply accumulator capacity (supports SF15 1024 and SCReLU up to 2048).
+pub const ACC_MAX: usize = 2048;
 pub const FT_IN: usize = 22528; // 64 squares * 704 piece slots / 2
 pub const PSQT_BUCKETS: usize = 8;
 pub const LAYER_STACKS: usize = 8;

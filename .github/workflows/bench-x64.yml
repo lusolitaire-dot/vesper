@@ -2,6 +2,12 @@ name: Bench x86_64
 
 on:
   workflow_dispatch:
+    inputs:
+      net_url:
+        description: 'SCReLU net .bin URL to benchmark (supports 768/1024/1536/2048)'
+        required: false
+        default: 'https://github.com/lusolitaire-dot/vesper/releases/download/v1.1.0/vesper-v3-1536x10hm.bin'
+        type: string
 
 jobs:
   bench:
@@ -18,10 +24,17 @@ jobs:
       - name: Hardware info
         run: lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 5
 
-      - name: Download Vesper v2 net and Stockfish 19
+      - name: Download Vesper net and Stockfish 19
+        env:
+          INPUT_NET_URL: ${{ inputs.net_url }}
         run: |
           set -euo pipefail
-          curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.0.0/vesper-v2-1024x10hm.bin" -o net.bin
+          NET_URL="${INPUT_NET_URL:-https://github.com/lusolitaire-dot/vesper/releases/download/v1.1.0/vesper-v3-1536x10hm.bin}"
+          echo "Downloading Vesper net: $NET_URL"
+          if ! curl -fL "$NET_URL" -o net.bin; then
+            echo "Fallback to v1.0.0 net"
+            curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.0.0/vesper-v2-1024x10hm.bin" -o net.bin
+          fi
           ls -lh net.bin
 
           SF_URL="https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz"
@@ -119,15 +132,18 @@ jobs:
           collect_pgo "-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt" ./vesper-avx2-pgo
 
           echo "=== Building vesper-avx512-pgo ==="
-          collect_pgo "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx2,+fma,+bmi1,+bmi2,+popcnt" ./vesper-avx512-pgo
+          if grep -qw avx512bw /proc/cpuinfo; then
+            collect_pgo "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx2,+fma,+bmi1,+bmi2,+popcnt" ./vesper-avx512-pgo
+          else
+            echo "Runner CPU lacks AVX-512BW; skipping AVX-512 PGO build."
+          fi
 
-          ls -lh ./vesper-sse2 ./vesper-avx2 ./vesper-avx2-pgo ./vesper-avx512-pgo
+          ls -lh ./vesper-sse2 ./vesper-avx2 ./vesper-avx2-pgo ./vesper-avx512-pgo 2>/dev/null || true
 
       - name: Run head-to-head x86_64 NPS benchmark
         run: |
           python3 - <<'PY'
-          import re
-          import subprocess
+          import os, re, subprocess
 
           KIWIPETE = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
 
@@ -203,17 +219,22 @@ jobs:
 
           sf_compiler("./stockfish-19")
 
-          print("\n=== Vesper bench ===")
-          for name in ["./vesper-sse2", "./vesper-avx2", "./vesper-avx2-pgo", "./vesper-avx512-pgo"]:
-              run_bench(name)
-
-          engines = [
-              ("vesper-sse2", "./vesper-sse2"),
-              ("vesper-avx2", "./vesper-avx2"),
-              ("vesper-avx2-pgo", "./vesper-avx2-pgo"),
-              ("vesper-avx512-pgo", "./vesper-avx512-pgo"),
-              ("stockfish-19", "./stockfish-19"),
+          vesper_bins = [
+              (lbl, path)
+              for lbl, path in [
+                  ("vesper-sse2", "./vesper-sse2"),
+                  ("vesper-avx2", "./vesper-avx2"),
+                  ("vesper-avx2-pgo", "./vesper-avx2-pgo"),
+                  ("vesper-avx512-pgo", "./vesper-avx512-pgo"),
+              ]
+              if os.path.exists(path)
           ]
+
+          print("\n=== Vesper bench ===")
+          for _, path in vesper_bins:
+              run_bench(path)
+
+          engines = vesper_bins + [("stockfish-19", "./stockfish-19")]
 
           for threads in (1, 4):
               print(f"\n=== Kiwipete go movetime 3000 ({threads}T, Hash 64) ===")

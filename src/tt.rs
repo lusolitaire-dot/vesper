@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 pub const BOUND_EXACT: u8 = 0;
 pub const BOUND_LOWER: u8 = 1;
 pub const BOUND_UPPER: u8 = 2;
+pub const EVAL_NONE: i16 = i16::MIN;
 
 #[derive(Copy, Clone, Default)]
 pub struct Entry {
@@ -172,10 +173,15 @@ impl TT {
 
         let mut replace = 0;
         let mut worst = i32::MAX;
+        let mut found = false;
+        let mut same_key = false;
+        let mut old_entry = Entry::default();
+
         for (i, e) in bucket.entries.iter().enumerate() {
             let d = e.data.load(Ordering::Relaxed);
             if d == 0 {
                 replace = i;
+                found = true;
                 break;
             }
             let entry = Entry::unpack(d);
@@ -195,6 +201,9 @@ impl TT {
                     return;
                 }
                 replace = i;
+                found = true;
+                same_key = true;
+                old_entry = entry;
                 break;
             }
             // Qsearch stores may only evict slots at depth <= 1; deeper
@@ -202,29 +211,37 @@ impl TT {
             if qsearch_only && entry.depth > 1 {
                 continue;
             }
-            let age_penalty = if entry.gen != cur_gen { 0 } else { 256 };
-            let value = entry.depth as i32 * 8 + age_penalty;
+            // Stockfish-style relative-age replacement: evict shallowest / oldest.
+            let age_diff = cur_gen.wrapping_sub(entry.gen) & 0x1F;
+            let value = entry.depth as i32 - 8 * (age_diff as i32);
             if value < worst {
                 worst = value;
                 replace = i;
+                found = true;
             }
         }
-        if qsearch_only {
-            // No eligible slot (all deep): skip the store entirely.
-            let eligible = bucket.entries.iter().any(|e| {
-                let d = e.data.load(Ordering::Relaxed);
-                d == 0
-                    || (e.key_xor.load(Ordering::Relaxed) ^ d) == key
-                    || Entry::unpack(d).depth <= 1
-            });
-            if !eligible {
-                return;
-            }
+        if !found {
+            return;
         }
 
-        let mv_raw = mv.0;
+        // Preserve an existing best move when overwriting the same key with
+        // Move::NULL or a fail-low (BOUND_UPPER) over a proven LOWER/EXACT move,
+        // and preserve tt_pv history on the same key.
+        let mv_raw = if same_key
+            && old_entry.mv != 0
+            && (mv == Move::NULL || (bound == BOUND_UPPER && old_entry.bound != BOUND_UPPER))
+        {
+            old_entry.mv
+        } else {
+            mv.0
+        };
+        let tt_pv = tt_pv || (same_key && old_entry.tt_pv);
         let score_c = score.clamp(-32000, 32000) as i16;
-        let eval_c = eval.clamp(-32000, 32000) as i16;
+        let eval_c = if eval == EVAL_NONE as i32 {
+            EVAL_NONE
+        } else {
+            eval.clamp(-32000, 32000) as i16
+        };
         let depth_c = depth.clamp(-128, 127) as i8;
         let mut bound = bound;
         let mut new_d = Entry::pack(mv_raw, score_c, eval_c, depth_c, bound, tt_pv, cur_gen);
@@ -268,5 +285,48 @@ impl TT {
             }
         }
         used * 1000 / (sample * 4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_move_and_tt_pv_on_upper_or_null_overwrite() {
+        let tt = TT::new(1);
+        let key = 0x1234_5678_9ABC_DEF0u64;
+        let m1 = Move::new(12, 28); // e2e4
+        let m2 = Move::new(11, 27); // d2d4
+        tt.store(key, m1, 50, 40, 8, BOUND_LOWER, true);
+        // Same-key fail-low at equal depth with different move: keep m1 and tt_pv!
+        tt.store(key, m2, 30, 40, 8, BOUND_UPPER, false);
+        let e = tt.probe(key).expect("entry present");
+        assert_eq!(e.get_move(), m1);
+        assert!(e.tt_pv);
+        // Same-key exact overwrite with Move::NULL: still preserve m1!
+        tt.store(key, Move::NULL, 35, 40, 9, BOUND_EXACT, false);
+        let e2 = tt.probe(key).expect("entry present");
+        assert_eq!(e2.get_move(), m1);
+        assert!(e2.tt_pv);
+        assert_eq!(e2.bound, BOUND_EXACT);
+    }
+
+    #[test]
+    fn qsearch_never_evicts_deep_entries() {
+        let tt = TT::new(1);
+        // Four distinct keys mapping to bucket 0
+        let stride = (tt.mask + 1) as u64;
+        for i in 0..4u64 {
+            let k = i * stride + 7;
+            tt.store(k, Move::new(1, 18), 10, 10, 6, BOUND_EXACT, false);
+        }
+        // Try a qsearch store into the same full bucket
+        let qk = 4 * stride + 7;
+        tt.store_qsearch(qk, Move::new(2, 19), 5, 5, BOUND_LOWER);
+        assert!(tt.probe(qk).is_none());
+        for i in 0..4u64 {
+            assert!(tt.probe(i * stride + 7).is_some());
+        }
     }
 }
