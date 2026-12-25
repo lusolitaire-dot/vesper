@@ -920,62 +920,127 @@ fn sc_update_inplace_copy_dot_fast(
         let mut s5 = vdupq_n_s32(0);
         let mut s6 = vdupq_n_s32(0);
         let mut s7 = vdupq_n_s32(0);
-        let mut i = 0usize;
-        while i < hl {
-            let mut a0 = vld1q_s16(d1.add(i));
-            let mut a1 = vld1q_s16(d1.add(i + 8));
-            let mut a2 = vld1q_s16(d1.add(i + 16));
-            let mut a3 = vld1q_s16(d1.add(i + 24));
-            for (k, &idx) in subs.iter().enumerate() {
-                if let Some(&next) = subs.get(k + 1) {
-                    prefetch_l0_row(base.add(next * hl + i));
-                }
-                let r = base.add(idx * hl + i);
-                a0 = vsubq_s16(a0, vld1q_s16(r));
-                a1 = vsubq_s16(a1, vld1q_s16(r.add(8)));
-                a2 = vsubq_s16(a2, vld1q_s16(r.add(16)));
-                a3 = vsubq_s16(a3, vld1q_s16(r.add(24)));
+
+        macro_rules! dot32 {
+            ($a0:expr, $a1:expr, $a2:expr, $a3:expr, $i:expr) => {{
+                vst1q_s16(d1.add($i), $a0);
+                vst1q_s16(d1.add($i + 8), $a1);
+                vst1q_s16(d1.add($i + 16), $a2);
+                vst1q_s16(d1.add($i + 24), $a3);
+                vst1q_s16(d2.add($i), $a0);
+                vst1q_s16(d2.add($i + 8), $a1);
+                vst1q_s16(d2.add($i + 16), $a2);
+                vst1q_s16(d2.add($i + 24), $a3);
+
+                let v0 = vminq_s16(vmaxq_s16($a0, zero), v255);
+                let vw0 = vmulq_s16(v0, vld1q_s16(wp.add($i)));
+                s0 = vmlal_s16(s0, vget_low_s16(vw0), vget_low_s16(v0));
+                s1 = vmlal_high_s16(s1, vw0, v0);
+
+                let v1 = vminq_s16(vmaxq_s16($a1, zero), v255);
+                let vw1 = vmulq_s16(v1, vld1q_s16(wp.add($i + 8)));
+                s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
+                s3 = vmlal_high_s16(s3, vw1, v1);
+
+                let v2 = vminq_s16(vmaxq_s16($a2, zero), v255);
+                let vw2 = vmulq_s16(v2, vld1q_s16(wp.add($i + 16)));
+                s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
+                s5 = vmlal_high_s16(s5, vw2, v2);
+
+                let v3 = vminq_s16(vmaxq_s16($a3, zero), v255);
+                let vw3 = vmulq_s16(v3, vld1q_s16(wp.add($i + 24)));
+                s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
+                s7 = vmlal_high_s16(s7, vw3, v3);
+            }};
+        }
+
+        // Fast straight-line specializations for the hottest Finny delta counts.
+        if subs.len() == 1 && adds.len() == 1 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i)), vld1q_s16(r0.add(i))), vld1q_s16(p0.add(i)));
+                let a1 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i + 8)), vld1q_s16(r0.add(i + 8))), vld1q_s16(p0.add(i + 8)));
+                let a2 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i + 16)), vld1q_s16(r0.add(i + 16))), vld1q_s16(p0.add(i + 16)));
+                let a3 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i + 24)), vld1q_s16(r0.add(i + 24))), vld1q_s16(p0.add(i + 24)));
+                dot32!(a0, a1, a2, a3, i);
+                i += 32;
             }
-            for (k, &idx) in adds.iter().enumerate() {
-                if let Some(&next) = adds.get(k + 1) {
-                    prefetch_l0_row(base.add(next * hl + i));
-                }
-                let r = base.add(idx * hl + i);
-                a0 = vaddq_s16(a0, vld1q_s16(r));
-                a1 = vaddq_s16(a1, vld1q_s16(r.add(8)));
-                a2 = vaddq_s16(a2, vld1q_s16(r.add(16)));
-                a3 = vaddq_s16(a3, vld1q_s16(r.add(24)));
+        } else if subs.len() == 2 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i)), vaddq_s16(vld1q_s16(r0.add(i)), vld1q_s16(r1.add(i)))), vaddq_s16(vld1q_s16(p0.add(i)), vld1q_s16(p1.add(i))));
+                let a1 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i + 8)), vaddq_s16(vld1q_s16(r0.add(i + 8)), vld1q_s16(r1.add(i + 8)))), vaddq_s16(vld1q_s16(p0.add(i + 8)), vld1q_s16(p1.add(i + 8))));
+                let a2 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i + 16)), vaddq_s16(vld1q_s16(r0.add(i + 16)), vld1q_s16(r1.add(i + 16)))), vaddq_s16(vld1q_s16(p0.add(i + 16)), vld1q_s16(p1.add(i + 16))));
+                let a3 = vaddq_s16(vsubq_s16(vld1q_s16(d1.add(i + 24)), vaddq_s16(vld1q_s16(r0.add(i + 24)), vld1q_s16(r1.add(i + 24)))), vaddq_s16(vld1q_s16(p0.add(i + 24)), vld1q_s16(p1.add(i + 24))));
+                dot32!(a0, a1, a2, a3, i);
+                i += 32;
             }
-            vst1q_s16(d1.add(i), a0);
-            vst1q_s16(d1.add(i + 8), a1);
-            vst1q_s16(d1.add(i + 16), a2);
-            vst1q_s16(d1.add(i + 24), a3);
-            vst1q_s16(d2.add(i), a0);
-            vst1q_s16(d2.add(i + 8), a1);
-            vst1q_s16(d2.add(i + 16), a2);
-            vst1q_s16(d2.add(i + 24), a3);
-
-            let v0 = vminq_s16(vmaxq_s16(a0, zero), v255);
-            let vw0 = vmulq_s16(v0, vld1q_s16(wp.add(i)));
-            s0 = vmlal_s16(s0, vget_low_s16(vw0), vget_low_s16(v0));
-            s1 = vmlal_high_s16(s1, vw0, v0);
-
-            let v1 = vminq_s16(vmaxq_s16(a1, zero), v255);
-            let vw1 = vmulq_s16(v1, vld1q_s16(wp.add(i + 8)));
-            s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
-            s3 = vmlal_high_s16(s3, vw1, v1);
-
-            let v2 = vminq_s16(vmaxq_s16(a2, zero), v255);
-            let vw2 = vmulq_s16(v2, vld1q_s16(wp.add(i + 16)));
-            s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
-            s5 = vmlal_high_s16(s5, vw2, v2);
-
-            let v3 = vminq_s16(vmaxq_s16(a3, zero), v255);
-            let vw3 = vmulq_s16(v3, vld1q_s16(wp.add(i + 24)));
-            s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
-            s7 = vmlal_high_s16(s7, vw3, v3);
-
-            i += 32;
+        } else {
+            // Precompute row pointers & prefetch row starts ONCE outside the `hl` loop
+            // so LLVM keeps clean `ldp`/`stp` pairs with zero inner-loop multiplies or spills.
+            let mut sub_ptrs = [std::ptr::null::<i16>(); 64];
+            let mut add_ptrs = [std::ptr::null::<i16>(); 64];
+            let ns = subs.len();
+            let na = adds.len();
+            for k in 0..ns {
+                let p = base.add(*subs.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *sub_ptrs.get_unchecked_mut(k) = p;
+            }
+            for k in 0..na {
+                let p = base.add(*adds.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *add_ptrs.get_unchecked_mut(k) = p;
+            }
+            let mut i = 0usize;
+            while i < hl {
+                let mut a0 = vld1q_s16(d1.add(i));
+                let mut a1 = vld1q_s16(d1.add(i + 8));
+                let mut a2 = vld1q_s16(d1.add(i + 16));
+                let mut a3 = vld1q_s16(d1.add(i + 24));
+                let mut k = 0usize;
+                while k + 1 < ns {
+                    let r0 = (*sub_ptrs.get_unchecked(k)).add(i);
+                    let r1 = (*sub_ptrs.get_unchecked(k + 1)).add(i);
+                    a0 = vsubq_s16(a0, vaddq_s16(vld1q_s16(r0), vld1q_s16(r1)));
+                    a1 = vsubq_s16(a1, vaddq_s16(vld1q_s16(r0.add(8)), vld1q_s16(r1.add(8))));
+                    a2 = vsubq_s16(a2, vaddq_s16(vld1q_s16(r0.add(16)), vld1q_s16(r1.add(16))));
+                    a3 = vsubq_s16(a3, vaddq_s16(vld1q_s16(r0.add(24)), vld1q_s16(r1.add(24))));
+                    k += 2;
+                }
+                if k < ns {
+                    let r = (*sub_ptrs.get_unchecked(k)).add(i);
+                    a0 = vsubq_s16(a0, vld1q_s16(r));
+                    a1 = vsubq_s16(a1, vld1q_s16(r.add(8)));
+                    a2 = vsubq_s16(a2, vld1q_s16(r.add(16)));
+                    a3 = vsubq_s16(a3, vld1q_s16(r.add(24)));
+                }
+                k = 0;
+                while k + 1 < na {
+                    let r0 = (*add_ptrs.get_unchecked(k)).add(i);
+                    let r1 = (*add_ptrs.get_unchecked(k + 1)).add(i);
+                    a0 = vaddq_s16(a0, vaddq_s16(vld1q_s16(r0), vld1q_s16(r1)));
+                    a1 = vaddq_s16(a1, vaddq_s16(vld1q_s16(r0.add(8)), vld1q_s16(r1.add(8))));
+                    a2 = vaddq_s16(a2, vaddq_s16(vld1q_s16(r0.add(16)), vld1q_s16(r1.add(16))));
+                    a3 = vaddq_s16(a3, vaddq_s16(vld1q_s16(r0.add(24)), vld1q_s16(r1.add(24))));
+                    k += 2;
+                }
+                if k < na {
+                    let r = (*add_ptrs.get_unchecked(k)).add(i);
+                    a0 = vaddq_s16(a0, vld1q_s16(r));
+                    a1 = vaddq_s16(a1, vld1q_s16(r.add(8)));
+                    a2 = vaddq_s16(a2, vld1q_s16(r.add(16)));
+                    a3 = vaddq_s16(a3, vld1q_s16(r.add(24)));
+                }
+                dot32!(a0, a1, a2, a3, i);
+                i += 32;
+            }
         }
         let a = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
         let b = vaddq_s32(vaddq_s32(s4, s5), vaddq_s32(s6, s7));
@@ -1288,58 +1353,125 @@ fn sc_apply_multi_dot_fast(
         let mut s5 = vdupq_n_s32(0);
         let mut s6 = vdupq_n_s32(0);
         let mut s7 = vdupq_n_s32(0);
-        let mut i = 0usize;
-        while i < hl {
-            let mut a0 = vld1q_s16(sp.add(i));
-            let mut a1 = vld1q_s16(sp.add(i + 8));
-            let mut a2 = vld1q_s16(sp.add(i + 16));
-            let mut a3 = vld1q_s16(sp.add(i + 24));
-            for (k, &idx) in subs.iter().enumerate() {
-                if let Some(&next) = subs.get(k + 1) {
-                    prefetch_l0_row(base.add(next * hl + i));
-                }
-                let r = base.add(idx * hl + i);
-                a0 = vsubq_s16(a0, vld1q_s16(r));
-                a1 = vsubq_s16(a1, vld1q_s16(r.add(8)));
-                a2 = vsubq_s16(a2, vld1q_s16(r.add(16)));
-                a3 = vsubq_s16(a3, vld1q_s16(r.add(24)));
+
+        macro_rules! store_dot32 {
+            ($a0:expr, $a1:expr, $a2:expr, $a3:expr, $i:expr) => {{
+                vst1q_s16(dp.add($i), $a0);
+                vst1q_s16(dp.add($i + 8), $a1);
+                vst1q_s16(dp.add($i + 16), $a2);
+                vst1q_s16(dp.add($i + 24), $a3);
+
+                let v0 = vminq_s16(vmaxq_s16($a0, zero), v255);
+                let vw0 = vmulq_s16(v0, vld1q_s16(wp.add($i)));
+                s0 = vmlal_s16(s0, vget_low_s16(vw0), vget_low_s16(v0));
+                s1 = vmlal_high_s16(s1, vw0, v0);
+
+                let v1 = vminq_s16(vmaxq_s16($a1, zero), v255);
+                let vw1 = vmulq_s16(v1, vld1q_s16(wp.add($i + 8)));
+                s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
+                s3 = vmlal_high_s16(s3, vw1, v1);
+
+                let v2 = vminq_s16(vmaxq_s16($a2, zero), v255);
+                let vw2 = vmulq_s16(v2, vld1q_s16(wp.add($i + 16)));
+                s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
+                s5 = vmlal_high_s16(s5, vw2, v2);
+
+                let v3 = vminq_s16(vmaxq_s16($a3, zero), v255);
+                let vw3 = vmulq_s16(v3, vld1q_s16(wp.add($i + 24)));
+                s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
+                s7 = vmlal_high_s16(s7, vw3, v3);
+            }};
+        }
+
+        // Specialized straight-line kernels for the #1 and #2 multi-ply cases:
+        // (2, 2) = castling & 2-ply quiet+quiet; (3, 2) = 2-ply quiet+capture (qsearch/check skip).
+        if subs.len() == 2 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = vaddq_s16(vsubq_s16(vld1q_s16(sp.add(i)), vaddq_s16(vld1q_s16(r0.add(i)), vld1q_s16(r1.add(i)))), vaddq_s16(vld1q_s16(p0.add(i)), vld1q_s16(p1.add(i))));
+                let a1 = vaddq_s16(vsubq_s16(vld1q_s16(sp.add(i + 8)), vaddq_s16(vld1q_s16(r0.add(i + 8)), vld1q_s16(r1.add(i + 8)))), vaddq_s16(vld1q_s16(p0.add(i + 8)), vld1q_s16(p1.add(i + 8))));
+                let a2 = vaddq_s16(vsubq_s16(vld1q_s16(sp.add(i + 16)), vaddq_s16(vld1q_s16(r0.add(i + 16)), vld1q_s16(r1.add(i + 16)))), vaddq_s16(vld1q_s16(p0.add(i + 16)), vld1q_s16(p1.add(i + 16))));
+                let a3 = vaddq_s16(vsubq_s16(vld1q_s16(sp.add(i + 24)), vaddq_s16(vld1q_s16(r0.add(i + 24)), vld1q_s16(r1.add(i + 24)))), vaddq_s16(vld1q_s16(p0.add(i + 24)), vld1q_s16(p1.add(i + 24))));
+                store_dot32!(a0, a1, a2, a3, i);
+                i += 32;
             }
-            for (k, &idx) in adds.iter().enumerate() {
-                if let Some(&next) = adds.get(k + 1) {
-                    prefetch_l0_row(base.add(next * hl + i));
-                }
-                let r = base.add(idx * hl + i);
-                a0 = vaddq_s16(a0, vld1q_s16(r));
-                a1 = vaddq_s16(a1, vld1q_s16(r.add(8)));
-                a2 = vaddq_s16(a2, vld1q_s16(r.add(16)));
-                a3 = vaddq_s16(a3, vld1q_s16(r.add(24)));
+        } else if subs.len() == 3 && adds.len() == 2 {
+            let r0 = base.add(*subs.get_unchecked(0) * hl);
+            let r1 = base.add(*subs.get_unchecked(1) * hl);
+            let r2 = base.add(*subs.get_unchecked(2) * hl);
+            let p0 = base.add(*adds.get_unchecked(0) * hl);
+            let p1 = base.add(*adds.get_unchecked(1) * hl);
+            let mut i = 0usize;
+            while i < hl {
+                let a0 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(sp.add(i)), vaddq_s16(vld1q_s16(r0.add(i)), vld1q_s16(r1.add(i)))), vld1q_s16(r2.add(i))), vaddq_s16(vld1q_s16(p0.add(i)), vld1q_s16(p1.add(i))));
+                let a1 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(sp.add(i + 8)), vaddq_s16(vld1q_s16(r0.add(i + 8)), vld1q_s16(r1.add(i + 8)))), vld1q_s16(r2.add(i + 8))), vaddq_s16(vld1q_s16(p0.add(i + 8)), vld1q_s16(p1.add(i + 8))));
+                let a2 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(sp.add(i + 16)), vaddq_s16(vld1q_s16(r0.add(i + 16)), vld1q_s16(r1.add(i + 16)))), vld1q_s16(r2.add(i + 16))), vaddq_s16(vld1q_s16(p0.add(i + 16)), vld1q_s16(p1.add(i + 16))));
+                let a3 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(sp.add(i + 24)), vaddq_s16(vld1q_s16(r0.add(i + 24)), vld1q_s16(r1.add(i + 24)))), vld1q_s16(r2.add(i + 24))), vaddq_s16(vld1q_s16(p0.add(i + 24)), vld1q_s16(p1.add(i + 24))));
+                store_dot32!(a0, a1, a2, a3, i);
+                i += 32;
             }
-            vst1q_s16(dp.add(i), a0);
-            vst1q_s16(dp.add(i + 8), a1);
-            vst1q_s16(dp.add(i + 16), a2);
-            vst1q_s16(dp.add(i + 24), a3);
-
-            let v0 = vminq_s16(vmaxq_s16(a0, zero), v255);
-            let vw0 = vmulq_s16(v0, vld1q_s16(wp.add(i)));
-            s0 = vmlal_s16(s0, vget_low_s16(vw0), vget_low_s16(v0));
-            s1 = vmlal_high_s16(s1, vw0, v0);
-
-            let v1 = vminq_s16(vmaxq_s16(a1, zero), v255);
-            let vw1 = vmulq_s16(v1, vld1q_s16(wp.add(i + 8)));
-            s2 = vmlal_s16(s2, vget_low_s16(vw1), vget_low_s16(v1));
-            s3 = vmlal_high_s16(s3, vw1, v1);
-
-            let v2 = vminq_s16(vmaxq_s16(a2, zero), v255);
-            let vw2 = vmulq_s16(v2, vld1q_s16(wp.add(i + 16)));
-            s4 = vmlal_s16(s4, vget_low_s16(vw2), vget_low_s16(v2));
-            s5 = vmlal_high_s16(s5, vw2, v2);
-
-            let v3 = vminq_s16(vmaxq_s16(a3, zero), v255);
-            let vw3 = vmulq_s16(v3, vld1q_s16(wp.add(i + 24)));
-            s6 = vmlal_s16(s6, vget_low_s16(vw3), vget_low_s16(v3));
-            s7 = vmlal_high_s16(s7, vw3, v3);
-
-            i += 32;
+        } else {
+            let mut sub_ptrs = [std::ptr::null::<i16>(); 32];
+            let mut add_ptrs = [std::ptr::null::<i16>(); 32];
+            let ns = subs.len();
+            let na = adds.len();
+            for k in 0..ns {
+                let p = base.add(*subs.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *sub_ptrs.get_unchecked_mut(k) = p;
+            }
+            for k in 0..na {
+                let p = base.add(*adds.get_unchecked(k) * hl);
+                prefetch_l0_row(p);
+                *add_ptrs.get_unchecked_mut(k) = p;
+            }
+            let mut i = 0usize;
+            while i < hl {
+                let mut a0 = vld1q_s16(sp.add(i));
+                let mut a1 = vld1q_s16(sp.add(i + 8));
+                let mut a2 = vld1q_s16(sp.add(i + 16));
+                let mut a3 = vld1q_s16(sp.add(i + 24));
+                let mut k = 0usize;
+                while k + 1 < ns {
+                    let r0 = (*sub_ptrs.get_unchecked(k)).add(i);
+                    let r1 = (*sub_ptrs.get_unchecked(k + 1)).add(i);
+                    a0 = vsubq_s16(a0, vaddq_s16(vld1q_s16(r0), vld1q_s16(r1)));
+                    a1 = vsubq_s16(a1, vaddq_s16(vld1q_s16(r0.add(8)), vld1q_s16(r1.add(8))));
+                    a2 = vsubq_s16(a2, vaddq_s16(vld1q_s16(r0.add(16)), vld1q_s16(r1.add(16))));
+                    a3 = vsubq_s16(a3, vaddq_s16(vld1q_s16(r0.add(24)), vld1q_s16(r1.add(24))));
+                    k += 2;
+                }
+                if k < ns {
+                    let r = (*sub_ptrs.get_unchecked(k)).add(i);
+                    a0 = vsubq_s16(a0, vld1q_s16(r));
+                    a1 = vsubq_s16(a1, vld1q_s16(r.add(8)));
+                    a2 = vsubq_s16(a2, vld1q_s16(r.add(16)));
+                    a3 = vsubq_s16(a3, vld1q_s16(r.add(24)));
+                }
+                k = 0;
+                while k + 1 < na {
+                    let r0 = (*add_ptrs.get_unchecked(k)).add(i);
+                    let r1 = (*add_ptrs.get_unchecked(k + 1)).add(i);
+                    a0 = vaddq_s16(a0, vaddq_s16(vld1q_s16(r0), vld1q_s16(r1)));
+                    a1 = vaddq_s16(a1, vaddq_s16(vld1q_s16(r0.add(8)), vld1q_s16(r1.add(8))));
+                    a2 = vaddq_s16(a2, vaddq_s16(vld1q_s16(r0.add(16)), vld1q_s16(r1.add(16))));
+                    a3 = vaddq_s16(a3, vaddq_s16(vld1q_s16(r0.add(24)), vld1q_s16(r1.add(24))));
+                    k += 2;
+                }
+                if k < na {
+                    let r = (*add_ptrs.get_unchecked(k)).add(i);
+                    a0 = vaddq_s16(a0, vld1q_s16(r));
+                    a1 = vaddq_s16(a1, vld1q_s16(r.add(8)));
+                    a2 = vaddq_s16(a2, vld1q_s16(r.add(16)));
+                    a3 = vaddq_s16(a3, vld1q_s16(r.add(24)));
+                }
+                store_dot32!(a0, a1, a2, a3, i);
+                i += 32;
+            }
         }
         let a = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
         let b = vaddq_s32(vaddq_s32(s4, s5), vaddq_s32(s6, s7));
@@ -2623,8 +2755,12 @@ impl ScreluNet {
         out: &mut [i16],
     ) {
         let hl = self.hl;
-        let mirror = Self::mirror_bit(ksq);
-        let bucket = Self::bucket_of(persp, ksq);
+        let ok = (ksq as usize) ^ (persp * 56);
+        let mirror = ((ok & 7) > 3) as usize;
+        let flip = if mirror != 0 { 7usize } else { 0usize };
+        let bucket = BUCKET_TABLE[ok];
+        let p_xor = (persp * 56) ^ flip;
+        let base_bucket = bucket * 768;
         let slot = (persp * 2 + mirror) * INPUT_BUCKETS + bucket;
         let fe = &mut finny.entries[slot];
         if fe.generation != gen {
@@ -2642,16 +2778,18 @@ impl ScreluNet {
             if old == cur {
                 continue;
             }
+            let them = (piece_color(pc).idx() != persp) as usize;
+            let pc_base = base_bucket + them * 384 + piece_type(pc) * 64;
             let mut rem = old & !cur;
             while rem != 0 {
-                let s = pop_lsb(&mut rem);
-                subs[n_sub] = Self::feature(pc, s, ksq, persp);
+                let s = pop_lsb(&mut rem) as usize;
+                subs[n_sub] = pc_base + (s ^ p_xor);
                 n_sub += 1;
             }
             let mut add = cur & !old;
             while add != 0 {
-                let s = pop_lsb(&mut add);
-                adds[n_add] = Self::feature(pc, s, ksq, persp);
+                let s = pop_lsb(&mut add) as usize;
+                adds[n_add] = pc_base + (s ^ p_xor);
                 n_add += 1;
             }
             fe.bb[pc as usize] = cur;
@@ -2681,8 +2819,12 @@ impl ScreluNet {
         w: &[i16],
     ) -> i32 {
         let hl = self.hl;
-        let mirror = Self::mirror_bit(ksq);
-        let bucket = Self::bucket_of(persp, ksq);
+        let ok = (ksq as usize) ^ (persp * 56);
+        let mirror = ((ok & 7) > 3) as usize;
+        let flip = if mirror != 0 { 7usize } else { 0usize };
+        let bucket = BUCKET_TABLE[ok];
+        let p_xor = (persp * 56) ^ flip;
+        let base_bucket = bucket * 768;
         let slot = (persp * 2 + mirror) * INPUT_BUCKETS + bucket;
         let fe = &mut finny.entries[slot];
         if fe.generation != gen {
@@ -2700,16 +2842,18 @@ impl ScreluNet {
             if old == cur {
                 continue;
             }
+            let them = (piece_color(pc).idx() != persp) as usize;
+            let pc_base = base_bucket + them * 384 + piece_type(pc) * 64;
             let mut rem = old & !cur;
             while rem != 0 {
-                let s = pop_lsb(&mut rem);
-                subs[n_sub] = Self::feature(pc, s, ksq, persp);
+                let s = pop_lsb(&mut rem) as usize;
+                subs[n_sub] = pc_base + (s ^ p_xor);
                 n_sub += 1;
             }
             let mut add = cur & !old;
             while add != 0 {
-                let s = pop_lsb(&mut add);
-                adds[n_add] = Self::feature(pc, s, ksq, persp);
+                let s = pop_lsb(&mut add) as usize;
+                adds[n_add] = pc_base + (s ^ p_xor);
                 n_add += 1;
             }
             fe.bb[pc as usize] = cur;

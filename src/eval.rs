@@ -448,8 +448,8 @@ pub fn evaluate_with_finny(
     screlu_finny: Option<&mut crate::screlu::ScreluFinny>,
 ) -> i32 {
     match net {
-        Some(EvalCore::Sf15(n)) => crate::nnue::try_evaluate_with_finny(pos, n, finny),
         Some(EvalCore::Screlu(n)) => crate::screlu::try_evaluate_with_finny(pos, n, screlu_finny),
+        Some(EvalCore::Sf15(n)) => crate::nnue::try_evaluate_with_finny(pos, n, finny),
         #[cfg(feature = "eval-sf18")]
         Some(EvalCore::Sf18(n)) => crate::sf18::try_evaluate_with(pos, n),
         Some(EvalCore::Patricia(n)) => crate::patricia::try_evaluate_with(pos, n),

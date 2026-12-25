@@ -45,12 +45,14 @@ pub fn set_high_qos() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_high_qos() {}
 
+#[repr(C, align(16))]
 #[derive(Copy, Clone)]
 struct QuietEntry {
     sc: i32,
     qh: i32,
     tb: i16,
     mv: Move,
+    _pad: u32,
 }
 
 #[derive(Copy, Clone)]
@@ -177,18 +179,20 @@ impl MovePicker {
         start: usize,
         end: usize,
     ) -> (Move, bool) {
+        debug_assert!(start < end && end <= arr.len());
         unsafe {
             let mut bi = start;
-            let mut bs = arr[start].assume_init_ref().0;
+            let mut bs = arr.get_unchecked(start).assume_init_ref().0;
             for j in (start + 1)..end {
-                let s = arr[j].assume_init_ref().0;
+                let s = arr.get_unchecked(j).assume_init_ref().0;
                 if s > bs {
                     bs = s;
                     bi = j;
                 }
             }
-            arr.swap(start, bi);
-            let e = *arr[start].assume_init_ref();
+            let ptr = arr.as_mut_ptr();
+            std::ptr::swap(ptr.add(start), ptr.add(bi));
+            let e = *(*ptr.add(start)).assume_init_ref();
             (e.1, e.2)
         }
     }
@@ -199,18 +203,20 @@ impl MovePicker {
         start: usize,
         end: usize,
     ) -> Move {
+        debug_assert!(start < end && end <= arr.len());
         unsafe {
             let mut bi = start;
-            let mut bs = arr[start].assume_init_ref().0;
+            let mut bs = arr.get_unchecked(start).assume_init_ref().0;
             for j in (start + 1)..end {
-                let s = arr[j].assume_init_ref().0;
+                let s = arr.get_unchecked(j).assume_init_ref().0;
                 if s > bs {
                     bs = s;
                     bi = j;
                 }
             }
-            arr.swap(start, bi);
-            arr[start].assume_init_ref().1
+            let ptr = arr.as_mut_ptr();
+            std::ptr::swap(ptr.add(start), ptr.add(bi));
+            (*ptr.add(start)).assume_init_ref().1
         }
     }
 
@@ -220,18 +226,20 @@ impl MovePicker {
         start: usize,
         end: usize,
     ) -> QuietEntry {
+        debug_assert!(start < end && end <= arr.len());
         unsafe {
             let mut bi = start;
-            let mut bs = arr[start].assume_init_ref().sc;
+            let mut bs = arr.get_unchecked(start).assume_init_ref().sc;
             for j in (start + 1)..end {
-                let s = arr[j].assume_init_ref().sc;
+                let s = arr.get_unchecked(j).assume_init_ref().sc;
                 if s > bs {
                     bs = s;
                     bi = j;
                 }
             }
-            arr.swap(start, bi);
-            *arr[start].assume_init_ref()
+            let ptr = arr.as_mut_ptr();
+            std::ptr::swap(ptr.add(start), ptr.add(bi));
+            *(*ptr.add(start)).assume_init_ref()
         }
     }
 
@@ -334,6 +342,7 @@ impl MovePicker {
                 qh,
                 tb: tb as i16,
                 mv: m,
+                _pad: 0,
             });
             self.quiets_n += 1;
         }
@@ -1787,16 +1796,19 @@ impl Searcher {
         for i in 0..ml.len {
             let mut bi = i;
             // SAFETY: indices `0..ml.len` were initialized in the scoring loop.
-            let mut bs = unsafe { scores[i].assume_init() };
+            let mut bs = unsafe { scores.get_unchecked(i).assume_init() };
             for j in i + 1..ml.len {
-                let sj = unsafe { scores[j].assume_init() };
+                let sj = unsafe { scores.get_unchecked(j).assume_init() };
                 if sj > bs {
                     bs = sj;
                     bi = j;
                 }
             }
             ml.swap(i, bi);
-            scores.swap(i, bi);
+            unsafe {
+                let sp = scores.as_mut_ptr();
+                std::ptr::swap(sp.add(i), sp.add(bi));
+            }
             let m = ml.get(i);
             if m == tried_tt && tried_tt != Move::NULL {
                 continue;
@@ -1887,6 +1899,212 @@ impl Searcher {
             self.tt.store_qsearch(key, best_move, stored, raw_eval, bound);
         }
         best
+    }
+
+    #[inline(always)]
+    fn search_child(
+        &mut self,
+        pos: &mut Position,
+        alpha: i32,
+        beta: i32,
+        depth: i32,
+        ply: usize,
+        cut_node: bool,
+        in_check: bool,
+    ) -> i32 {
+        if depth <= 0 {
+            self.pv_len[ply] = ply;
+            self.qsearch(pos, alpha, beta, ply, in_check)
+        } else {
+            self.negamax(pos, alpha, beta, depth, ply, Move::NULL, cut_node, in_check)
+        }
+    }
+
+    /// Outlined ProbCut helper so `pc_ml` + `caps` (1 KB) never inflate `negamax`'s stack frame.
+    #[inline(never)]
+    fn try_probcut(
+        &mut self,
+        pos: &mut Position,
+        beta: i32,
+        depth: i32,
+        ply: usize,
+        excluded: Move,
+        cut_node: bool,
+        tt_move: Move,
+        tt_pv: bool,
+        tt_entry: Option<crate::tt::Entry>,
+        key: u64,
+        static_eval: i32,
+        tt_store_eval: i32,
+        improving: bool,
+    ) -> Option<i32> {
+        let p = self.params;
+        if p.probcut_sf == 2 {
+            let prob_beta = beta + p.probcut_margin - 50 * (improving as i32);
+            let tt_blocks = tt_entry.map_or(false, |e| {
+                let mut tts = e.score as i32;
+                if tts >= MATE_IN_MAX {
+                    tts -= ply as i32;
+                } else if tts <= -MATE_IN_MAX {
+                    tts += ply as i32;
+                }
+                e.depth as i32 >= depth - 3 && tts < prob_beta
+            });
+            if !tt_blocks {
+                let see_thresh = (prob_beta - static_eval).max(1);
+                let mut pc_ml = MoveList::new();
+                pos.generate_captures(&mut pc_ml);
+                let mut caps: [(i32, Move); 64] = [(i32::MIN, Move::NULL); 64];
+                let mut caps_n = 0usize;
+                for i in 0..pc_ml.len {
+                    let cm = pc_ml.get(i);
+                    if cm == excluded || !pos.see_ge(cm, see_thresh) {
+                        continue;
+                    }
+                    if caps_n < 64 {
+                        caps[caps_n] = (self.score_capture(pos, cm).0, cm);
+                        caps_n += 1;
+                    }
+                }
+                caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
+                for k in 0..caps_n {
+                    let cm = caps[k].1;
+                    let piece_before = piece_type(pos.board[cm.from() as usize]);
+                    pos.make_move(cm);
+                    self.tt.prefetch(pos.zobrist);
+                    self.move_stack[ply] = (piece_before, cm.to() as usize);
+                    let legal_pc = !pos.in_check(pos.stm.flip());
+                    let mut v = -INF;
+                    if legal_pc {
+                        let child_ic = pos.in_check(pos.stm);
+                        v = -self.qsearch(pos, -prob_beta, -prob_beta + 1, ply + 1, child_ic);
+                        if v >= prob_beta && !self.stopped {
+                            v = -self.search_child(
+                                pos,
+                                -prob_beta,
+                                -prob_beta + 1,
+                                depth - 4,
+                                ply + 1,
+                                !cut_node,
+                                child_ic,
+                            );
+                        }
+                    }
+                    pos.unmake_move(cm);
+                    if self.stopped {
+                        return Some(0);
+                    }
+                    if v >= prob_beta {
+                        if excluded == Move::NULL {
+                            self.tt.store(
+                                key,
+                                cm,
+                                v,
+                                tt_store_eval,
+                                depth - 3,
+                                BOUND_LOWER,
+                                tt_pv,
+                            );
+                        }
+                        return Some(v);
+                    }
+                }
+            }
+        } else if p.probcut_sf == 1 {
+            let prob_beta = beta + p.probcut_margin;
+            if static_eval < prob_beta {
+                let mut pc_ml = MoveList::new();
+                pos.generate_captures(&mut pc_ml);
+                let mut caps: [(i32, Move); 64] = [(i32::MIN, Move::NULL); 64];
+                let mut caps_n = 0usize;
+                for i in 0..pc_ml.len {
+                    let cm = pc_ml.get(i);
+                    if cm == excluded || !pos.see_ge(cm, 0) {
+                        continue;
+                    }
+                    if caps_n < 64 {
+                        caps[caps_n] = (self.score_move(pos, cm, tt_move, ply), cm);
+                        caps_n += 1;
+                    }
+                }
+                caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
+                for k in 0..caps_n {
+                    let cm = caps[k].1;
+                    let piece_before = piece_type(pos.board[cm.from() as usize]);
+                    pos.make_move(cm);
+                    self.tt.prefetch(pos.zobrist);
+                    self.move_stack[ply] = (piece_before, cm.to() as usize);
+                    let legal_pc = !pos.in_check(pos.stm.flip());
+                    let v = if legal_pc {
+                        let child_ic = pos.in_check(pos.stm);
+                        -self.search_child(
+                            pos,
+                            -prob_beta,
+                            -prob_beta + 1,
+                            depth - 4,
+                            ply + 1,
+                            !cut_node,
+                            child_ic,
+                        )
+                    } else {
+                        -INF
+                    };
+                    pos.unmake_move(cm);
+                    if self.stopped {
+                        return Some(0);
+                    }
+                    if v >= prob_beta {
+                        return Some(prob_beta);
+                    }
+                }
+            }
+        } else if static_eval - p.probcut_margin >= beta {
+            let prob_beta = beta + p.probcut_margin;
+            let mut pc_ml = MoveList::new();
+            pos.generate_captures(&mut pc_ml);
+            let mut best_cap = Move::NULL;
+            let mut best_cap_score = i32::MIN;
+            for i in 0..pc_ml.len {
+                let cm = pc_ml.get(i);
+                if cm == excluded || !pos.see_ge(cm, 0) {
+                    continue;
+                }
+                let sc = self.score_move(pos, cm, tt_move, ply);
+                if sc > best_cap_score {
+                    best_cap_score = sc;
+                    best_cap = cm;
+                }
+            }
+            if best_cap != Move::NULL {
+                let piece_before = piece_type(pos.board[best_cap.from() as usize]);
+                pos.make_move(best_cap);
+                self.tt.prefetch(pos.zobrist);
+                self.move_stack[ply] = (piece_before, best_cap.to() as usize);
+                let legal_pc = !pos.in_check(pos.stm.flip());
+                let v = if legal_pc {
+                    let child_ic = pos.in_check(pos.stm);
+                    -self.search_child(
+                        pos,
+                        -prob_beta,
+                        -prob_beta + 1,
+                        depth - 2,
+                        ply + 1,
+                        !cut_node,
+                        child_ic,
+                    )
+                } else {
+                    -INF
+                };
+                pos.unmake_move(best_cap);
+                if self.stopped {
+                    return Some(0);
+                }
+                if v >= prob_beta {
+                    return Some(prob_beta);
+                }
+            }
+        }
+        None
     }
 
     // ---------------------------------------------------------------- main search
@@ -2176,161 +2394,24 @@ impl Searcher {
             }
         }
 
-        // ProbCut: depth >= 5, non-PV, not in check.
-        // probcut_sf=0: legacy conservative form;
-        // probcut_sf=1: all SEE>=0 captures at depth-4;
-        // probcut_sf=2: Stockfish ProbCut (SEE >= prob_beta - static_eval, qsearch
-        // pre-filter, depth-4 verification, TT store).
+        // ProbCut: depth >= 5, non-PV, not in check (outlined to keep `negamax` stack tiny).
         if !pv_node && !in_check && depth >= 5 && beta.abs() < MATE_IN_MAX {
-            if self.params.probcut_sf == 2 {
-                let prob_beta = beta + p.probcut_margin - 50 * (improving as i32);
-                let tt_blocks = tt_entry.map_or(false, |e| {
-                    let mut tts = e.score as i32;
-                    if tts >= MATE_IN_MAX {
-                        tts -= ply as i32;
-                    } else if tts <= -MATE_IN_MAX {
-                        tts += ply as i32;
-                    }
-                    e.depth as i32 >= depth - 3 && tts < prob_beta
-                });
-                if !tt_blocks {
-                    let see_thresh = (prob_beta - static_eval).max(1);
-                    let mut pc_ml = MoveList::new();
-                    pos.generate_captures(&mut pc_ml);
-                    let mut caps: [(i32, Move); 64] = [(i32::MIN, Move::NULL); 64];
-                    let mut caps_n = 0usize;
-                    for i in 0..pc_ml.len {
-                        let cm = pc_ml.get(i);
-                        if cm == excluded || !pos.see_ge(cm, see_thresh) {
-                            continue;
-                        }
-                        if caps_n < 64 {
-                            caps[caps_n] = (self.score_capture(pos, cm).0, cm);
-                            caps_n += 1;
-                        }
-                    }
-                    caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
-                    for k in 0..caps_n {
-                        let cm = caps[k].1;
-                        let piece_before = piece_type(pos.board[cm.from() as usize]);
-                        pos.make_move(cm);
-                        self.tt.prefetch(pos.zobrist);
-                        self.move_stack[ply] = (piece_before, cm.to() as usize);
-                        let legal_pc = !pos.in_check(pos.stm.flip());
-                        let mut v = -INF;
-                        if legal_pc {
-                            let child_ic = pos.in_check(pos.stm);
-                            v = -self.qsearch(pos, -prob_beta, -prob_beta + 1, ply + 1, child_ic);
-                            if v >= prob_beta && !self.stopped {
-                                v = -self.negamax(
-                                    pos,
-                                    -prob_beta,
-                                    -prob_beta + 1,
-                                    depth - 4,
-                                    ply + 1,
-                                    Move::NULL,
-                                    !cut_node,
-                                    child_ic,
-                                );
-                            }
-                        }
-                        pos.unmake_move(cm);
-                        if self.stopped {
-                            return 0;
-                        }
-                        if v >= prob_beta {
-                            if excluded == Move::NULL {
-                                self.tt.store(
-                                    key,
-                                    cm,
-                                    v,
-                                    tt_store_eval,
-                                    depth - 3,
-                                    BOUND_LOWER,
-                                    tt_pv,
-                                );
-                            }
-                            return v;
-                        }
-                    }
-                }
-            } else if self.params.probcut_sf == 1 {
-                let prob_beta = beta + p.probcut_margin;
-                if static_eval < prob_beta {
-                    let mut pc_ml = MoveList::new();
-                    pos.generate_captures(&mut pc_ml);
-                    let mut caps: [(i32, Move); 64] = [(i32::MIN, Move::NULL); 64];
-                    let mut caps_n = 0usize;
-                    for i in 0..pc_ml.len {
-                        let cm = pc_ml.get(i);
-                        if cm == excluded || !pos.see_ge(cm, 0) {
-                            continue;
-                        }
-                        if caps_n < 64 {
-                            caps[caps_n] = (self.score_move(pos, cm, tt_move, ply), cm);
-                            caps_n += 1;
-                        }
-                    }
-                    caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
-                    for k in 0..caps_n {
-                        let cm = caps[k].1;
-                        let piece_before = piece_type(pos.board[cm.from() as usize]);
-                        pos.make_move(cm);
-                        self.tt.prefetch(pos.zobrist);
-                        self.move_stack[ply] = (piece_before, cm.to() as usize);
-                        let legal_pc = !pos.in_check(pos.stm.flip());
-                        let v = if legal_pc {
-                            let child_ic = pos.in_check(pos.stm);
-                            -self.negamax(pos, -prob_beta, -prob_beta + 1, depth - 4, ply + 1, Move::NULL, !cut_node, child_ic)
-                        } else {
-                            -INF
-                        };
-                        pos.unmake_move(cm);
-                        if self.stopped {
-                            return 0;
-                        }
-                        if v >= prob_beta {
-                            return prob_beta;
-                        }
-                    }
-                }
-            } else if static_eval - p.probcut_margin >= beta {
-                let prob_beta = beta + p.probcut_margin;
-                let mut pc_ml = MoveList::new();
-                pos.generate_captures(&mut pc_ml);
-                let mut best_cap = Move::NULL;
-                let mut best_cap_score = i32::MIN;
-                for i in 0..pc_ml.len {
-                    let cm = pc_ml.get(i);
-                    if cm == excluded || !pos.see_ge(cm, 0) {
-                        continue;
-                    }
-                    let sc = self.score_move(pos, cm, tt_move, ply);
-                    if sc > best_cap_score {
-                        best_cap_score = sc;
-                        best_cap = cm;
-                    }
-                }
-                if best_cap != Move::NULL {
-                    let piece_before = piece_type(pos.board[best_cap.from() as usize]);
-                    pos.make_move(best_cap);
-                    self.tt.prefetch(pos.zobrist);
-                    self.move_stack[ply] = (piece_before, best_cap.to() as usize);
-                    let legal_pc = !pos.in_check(pos.stm.flip());
-                    let v = if legal_pc {
-                        let child_ic = pos.in_check(pos.stm);
-                        -self.negamax(pos, -prob_beta, -prob_beta + 1, depth - 2, ply + 1, Move::NULL, !cut_node, child_ic)
-                    } else {
-                        -INF
-                    };
-                    pos.unmake_move(best_cap);
-                    if self.stopped {
-                        return 0;
-                    }
-                    if v >= prob_beta {
-                        return prob_beta;
-                    }
-                }
+            if let Some(v) = self.try_probcut(
+                pos,
+                beta,
+                depth,
+                ply,
+                excluded,
+                cut_node,
+                tt_move,
+                tt_pv,
+                tt_entry,
+                key,
+                static_eval,
+                tt_store_eval,
+                improving,
+            ) {
+                return v;
             }
         }
 
@@ -2354,7 +2435,7 @@ impl Searcher {
             pos.make_null_move();
             self.tt.prefetch(pos.zobrist);
             self.null_ply = ply + 1;
-            let score = -self.negamax(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, Move::NULL, !cut_node, false);
+            let score = -self.search_child(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, !cut_node, false);
             self.null_ply = saved_null;
             pos.unmake_null_move();
             self.move_stack[ply] = saved_ctx;
@@ -2534,7 +2615,7 @@ impl Searcher {
                 // depths when NNUE is loaded (keep depths 1-3 full-window on
                 // HCE fallback so quiet mate-in-2 sacrifices aren't RFP-pruned).
                 self.red_stack[ply + 1] = 0;
-                score = -self.negamax(pos, -beta, -alpha, new_depth, ply + 1, Move::NULL, false, gives_check);
+                score = -self.search_child(pos, -beta, -alpha, new_depth, ply + 1, false, gives_check);
             } else {
                 // Fractional LMR (1024ths of a ply).  Base table from
                 // params, then context: PV nodes reduce less, non-PV and
@@ -2596,13 +2677,12 @@ impl Searcher {
                 }
                 let reduced_depth = (new_depth - r / 1024).max(0);
                 self.red_stack[ply + 1] = r / 1024;
-                score = -self.negamax(
+                score = -self.search_child(
                     pos,
                     -alpha - 1,
                     -alpha,
                     reduced_depth,
                     ply + 1,
-                    Move::NULL,
                     if r > 0 { true } else { !cut_node },
                     gives_check,
                 );
@@ -2611,7 +2691,7 @@ impl Searcher {
                     let do_shallower = score < best + new_depth;
                     let re_depth = (new_depth + do_deeper as i32 - do_shallower as i32).max(1);
                     self.red_stack[ply + 1] = 0;
-                    score = -self.negamax(pos, -alpha - 1, -alpha, re_depth, ply + 1, Move::NULL, !cut_node, gives_check);
+                    score = -self.search_child(pos, -alpha - 1, -alpha, re_depth, ply + 1, !cut_node, gives_check);
                     if self.params.hist_v2 != 0 && is_quiet && score <= alpha && !self.stopped && ply >= 1 {
                         let (pp, pt) = self.move_stack[ply - 1];
                         if pp < 6 {
@@ -2622,7 +2702,7 @@ impl Searcher {
                 }
                 if score > alpha && score < beta {
                     self.red_stack[ply + 1] = 0;
-                    score = -self.negamax(pos, -beta, -alpha, new_depth, ply + 1, Move::NULL, false, gives_check);
+                    score = -self.search_child(pos, -beta, -alpha, new_depth, ply + 1, false, gives_check);
                 }
             }
             pos.unmake_move(m);
