@@ -1403,30 +1403,36 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+#[cold]
+fn grow_nnue_stacks(pos: &mut Position, ply: usize) {
+    let target = (ply + 16).max(136);
+    pos.nnue_stack.resize(target, Accumulator::new());
+    pos.nnue_dirty.resize(target, Dirty::empty());
+}
+
 /// Record the piece changes of the move that just reached the current ply.
 /// `king_moved` is the perspective whose own king moved (if any): every one of
 /// that side's features changes king bucket, so it must be refreshed in full
 /// rather than updated incrementally.
+#[inline]
 pub fn record_move(pos: &mut Position, changes: &[(u8, u8, bool)], king_moved: Option<usize>) {
-    if !is_enabled() && !crate::patricia::is_enabled() && !crate::screlu::is_enabled() {
-        // Handcrafted-eval searches never materialise accumulators, so
-        // recording deltas (and growing the stacks) is pure overhead.
-        // `ensure` treats a missing slot as "no ancestor", which is the
-        // correct full-refresh behaviour if a net is loaded later.
+    // Check SCReLU first (Vesper's primary backend): 1 atomic load on the hot path.
+    if !crate::screlu::is_enabled() && !is_enabled() && !crate::patricia::is_enabled() {
         return;
     }
     let ply = pos.history.len();
-    while pos.nnue_stack.len() <= ply {
-        pos.nnue_stack.push(Accumulator::new());
-        pos.nnue_dirty.push(Dirty::empty());
+    if pos.nnue_stack.len() <= ply {
+        grow_nnue_stacks(pos, ply);
     }
-    let mut d = Dirty::empty();
-    d.n = changes.len() as u8;
-    d.changes[..changes.len()].copy_from_slice(changes);
+    // Write directly in place without zero-initializing unused change slots.
+    let d = &mut pos.nnue_dirty[ply];
+    let n = changes.len();
+    d.n = n as u8;
+    d.changes[..n].copy_from_slice(changes);
+    d.king_moved = [false, false];
     if let Some(p) = king_moved {
         d.king_moved[p] = true;
     }
-    pos.nnue_dirty[ply] = d;
     pos.nnue_stack[ply].computed = false;
 }
 

@@ -415,6 +415,43 @@ impl Position {
         s
     }
 
+    #[inline(always)]
+    fn move_piece_z(&mut self, pc: u8, from: u8, to: u8, z: &Zobrist) {
+        let fb = bb(from) | bb(to);
+        let c = piece_color(pc).idx();
+        self.bb[pc as usize] ^= fb;
+        self.occ[c] ^= fb;
+        self.occ[2] ^= fb;
+        self.board[from as usize] = EMPTY;
+        self.board[to as usize] = pc;
+        let pt = piece_type(pc);
+        if pt == KING {
+            self.king_sq[c] = to;
+        }
+        let fi = from as usize;
+        let ti = to as usize;
+        self.zobrist ^= z.psq[pc as usize][fi] ^ z.psq[pc as usize][ti];
+        if pt == PAWN {
+            self.pawn_key ^= z.pawn_psq[c][fi] ^ z.pawn_psq[c][ti];
+        } else {
+            self.nonpawn_key[c] ^= z.nonpawn_psq[pc as usize][fi] ^ z.nonpawn_psq[pc as usize][ti];
+        }
+    }
+
+    #[inline(always)]
+    fn move_piece_nohash(&mut self, pc: u8, from: u8, to: u8) {
+        let fb = bb(from) | bb(to);
+        let c = piece_color(pc).idx();
+        self.bb[pc as usize] ^= fb;
+        self.occ[c] ^= fb;
+        self.occ[2] ^= fb;
+        self.board[from as usize] = EMPTY;
+        self.board[to as usize] = pc;
+        if piece_type(pc) == KING {
+            self.king_sq[c] = to;
+        }
+    }
+
     #[inline]
     pub fn put_piece(&mut self, pc: u8, s: u8) {
         self.put_piece_z(pc, s, zobrist());
@@ -788,11 +825,7 @@ impl Position {
     #[inline]
     pub fn check_squares(&self) -> [Bitboard; 6] {
         let them = self.stm.flip();
-        let kbb = self.bb[piece_index(them, KING) as usize];
-        if kbb == 0 {
-            return [0; 6];
-        }
-        let ksq = kbb.trailing_zeros() as u8;
+        let ksq = self.king_sq[them.idx()];
         let tabs = tables();
         let mag = magics::magics();
         let occ = self.occ[2];
@@ -1092,11 +1125,11 @@ impl Position {
             if captured != EMPTY {
                 self.remove_piece_z(captured, cap_sq, z);
             }
-            self.remove_piece_z(pc, from, z);
             if flag == FLAG_PROMO {
+                self.remove_piece_z(pc, from, z);
                 self.put_piece_z(piece_index(us, m.promo_pt()), to, z);
             } else {
-                self.put_piece_z(pc, to, z);
+                self.move_piece_z(pc, from, to, z);
             }
         }
 
@@ -1252,8 +1285,7 @@ impl Position {
             self.put_piece_nohash(piece_index(us, PAWN), from);
         } else {
             let pc = self.board[to as usize];
-            self.remove_piece_nohash(pc, to);
-            self.put_piece_nohash(pc, from);
+            self.move_piece_nohash(pc, to, from);
         }
 
         if st.captured != EMPTY {

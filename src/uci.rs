@@ -215,17 +215,20 @@ impl Engine {
             .spawn(move || {
                 crate::search::set_high_qos();
                 let (mv, _score) = searcher.search(&mut pos, limits);
-                if let Some(pm) = searcher.best_ponder_move() {
-                    println!(
+                let out_line = if let Some(pm) = searcher.best_ponder_move() {
+                    format!(
                         "bestmove {} ponder {}",
                         pos.format_uci_move(mv),
                         pos.format_uci_move(pm)
-                    );
+                    )
                 } else {
-                    println!("bestmove {}", pos.format_uci_move(mv));
-                }
-                io::stdout().flush().ok();
+                    format!("bestmove {}", pos.format_uci_move(mv))
+                };
+                // Return searcher BEFORE printing `bestmove` so a GUI sending
+                // `ucinewgame`/`setoption` immediately after `bestmove` never races.
                 let _ = tx.send(searcher);
+                println!("{}", out_line);
+                io::stdout().flush().ok();
             })
             .expect("spawn search thread");
     }
@@ -440,6 +443,14 @@ pub fn run() {
         if toks.is_empty() {
             continue;
         }
+        // Reap a finished worker before dispatching the next command so
+        // `ucinewgame` / `setoption` right after `bestmove` always see `searcher`.
+        if eng.searching {
+            if let Ok(s) = done_rx.try_recv() {
+                eng.searcher = Some(s);
+                eng.searching = false;
+            }
+        }
         match toks[0] {
             "uci" => {
                 #[cfg(feature = "embed-patricia")]
@@ -482,6 +493,15 @@ pub fn run() {
             }
             "isready" => println!("readyok"),
             "ucinewgame" => {
+                while eng.searching {
+                    PONDERING.store(false, Ordering::Release);
+                    STOP_REQUESTED.store(true, Ordering::Relaxed);
+                    if let Ok(s) = done_rx.recv() {
+                        eng.searcher = Some(s);
+                    }
+                    eng.searching = false;
+                }
+                STOP_REQUESTED.store(false, Ordering::Relaxed);
                 if let Some(s) = eng.searcher.as_mut() {
                     s.new_game();
                 }

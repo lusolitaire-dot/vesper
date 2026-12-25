@@ -461,10 +461,9 @@ impl Position {
             }
         }
 
-        // 2. Checkers: in double check only king moves can be legal.
+        // 2. Checkers: in double check (or malformed non-check input) only king moves apply.
         let checkers = self.attackers_to_color(ksq, them, occ_all);
-        debug_assert!(checkers != 0, "generate_evasions called when not in check");
-        if (checkers & (checkers - 1)) != 0 {
+        if checkers == 0 || (checkers & (checkers - 1)) != 0 {
             return;
         }
         let ck = checkers.trailing_zeros() as u8;

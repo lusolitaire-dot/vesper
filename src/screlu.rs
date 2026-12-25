@@ -2971,13 +2971,37 @@ impl ScreluNet {
                             let entry = &mut tail[0];
                             let mut sum = 0i32;
 
+                            // Precompute feature indices for both perspectives and prefetch
+                            // perspective 1's cold random L0 rows (from the 22-31 MB L0 table)
+                            // so their L3/DRAM latency overlaps with perspective 0's SIMD loop!
+                            let mut f_idx = [[0usize; 3]; 2];
+                            for persp in 0..2 {
+                                if reuse[persp] {
+                                    let ksq = king_sq[persp];
+                                    f_idx[persp][0] = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
+                                    f_idx[persp][1] = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
+                                    if !is_quiet {
+                                        f_idx[persp][2] = Self::feature(d.changes[2].0, d.changes[2].1, ksq, persp);
+                                    }
+                                }
+                            }
+                            if reuse[1] {
+                                let base = l0w.as_ptr();
+                                let n_rows = if is_quiet { 2 } else { 3 };
+                                unsafe {
+                                    for r in 0..n_rows {
+                                        prefetch_l0_row(base.add(f_idx[1][r] * hl));
+                                    }
+                                }
+                            }
+
                             for persp in 0..2 {
                                 let ksq = king_sq[persp];
                                 let w = if persp == stm { w_stm } else { w_ntm };
                                 if reuse[persp] {
+                                    let i0 = f_idx[persp][0];
+                                    let i1 = f_idx[persp][1];
                                     if is_quiet {
-                                        let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
-                                        let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
                                         sum += sc_copy_sub_add_dot_fast(
                                             &mut entry.acc[persp],
                                             &src.acc[persp],
@@ -2987,9 +3011,7 @@ impl ScreluNet {
                                             hl,
                                         );
                                     } else {
-                                        let i0 = Self::feature(d.changes[0].0, d.changes[0].1, ksq, persp);
-                                        let i1 = Self::feature(d.changes[1].0, d.changes[1].1, ksq, persp);
-                                        let i2 = Self::feature(d.changes[2].0, d.changes[2].1, ksq, persp);
+                                        let i2 = f_idx[persp][2];
                                         sum += sc_copy_sub2_add_dot_fast(
                                             &mut entry.acc[persp],
                                             &src.acc[persp],
