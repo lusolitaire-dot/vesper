@@ -1,4 +1,9 @@
-//! Runtime-generated magic bitboards for sliding pieces.
+//! Compact offset-indexed magic bitboards (and hardware BMI2 PEXT on x86-64).
+//!
+//! Each square reserves only `2^popcount(mask)` entries instead of a fixed
+//! 4096/512 stride:
+//!   - Rook table:   102,400 entries (800 KB, down from 2.0 MB — 2.56x smaller)
+//!   - Bishop table:   5,248 entries ( 41 KB, down from 256 KB — 6.24x smaller)
 //!
 //! Generated once at startup with a fixed seed, so tables are identical on
 //! every run (important for reproducible perft/bench results).
@@ -7,25 +12,28 @@ use crate::bitboard::*;
 use crate::types::*;
 use std::sync::OnceLock;
 
-const ROOK_STRIDE: usize = 4096; // 2^12
-const BISHOP_STRIDE: usize = 512; // 2^9
-
 const ROOK_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const BISHOP_DIRS: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct MagicEntry {
+    mask: Bitboard,
+    magic: u64,
+    offset: usize,
+    shift: u32,
+}
+
 pub struct Magics {
-    rook_mask: [Bitboard; 64],
-    rook_magic: [u64; 64],
-    rook_shift: [u8; 64],
-    rook_table: Vec<Bitboard>,
-    bishop_mask: [Bitboard; 64],
-    bishop_magic: [u64; 64],
-    bishop_shift: [u8; 64],
-    bishop_table: Vec<Bitboard>,
+    rook: [MagicEntry; 64],
+    bishop: [MagicEntry; 64],
+    rook_table: Box<[Bitboard]>,
+    bishop_table: Box<[Bitboard]>,
 }
 
 static MAGICS: OnceLock<Magics> = OnceLock::new();
 
+#[inline(always)]
 pub fn magics() -> &'static Magics {
     MAGICS.get_or_init(build)
 }
@@ -64,6 +72,7 @@ fn mask_for(s: u8, deltas: &[(i32, i32)]) -> Bitboard {
     m
 }
 
+#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
 #[inline]
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -74,7 +83,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 }
 
 fn subsets(mask: Bitboard) -> Vec<Bitboard> {
-    let mut v = Vec::with_capacity(4096);
+    let mut v = Vec::with_capacity(1usize << mask.count_ones());
     let mut sub = 0u64;
     loop {
         v.push(sub);
@@ -86,25 +95,25 @@ fn subsets(mask: Bitboard) -> Vec<Bitboard> {
     v
 }
 
+#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
 fn find_magic(
     s: u8,
     deltas: &[(i32, i32)],
-    stride: usize,
     rng: &mut u64,
-) -> (u64, u8, Bitboard, Vec<Bitboard>) {
+) -> (u64, u32, Bitboard, Vec<Bitboard>) {
     let mask = mask_for(s, deltas);
-    let bits = mask.count_ones() as u8;
+    let bits = mask.count_ones();
+    debug_assert!(bits > 0 && bits <= 12);
     let shift = 64 - bits;
+    let size = 1usize << bits;
     let occs = subsets(mask);
     let refs: Vec<Bitboard> = occs
         .iter()
         .map(|&o| slider_attacks(s, o, deltas))
         .collect();
 
-    // Buffers are hoisted out of the retry loop: allocating 32 KB per attempt
-    // made startup take most of a second.
-    let mut table = vec![0u64; stride];
-    let mut stamp = vec![0u32; stride];
+    let mut table = vec![0u64; size];
+    let mut stamp = vec![0u32; size];
     let mut attempt: u32 = 0;
 
     loop {
@@ -130,47 +139,94 @@ fn find_magic(
     }
 }
 
-fn build() -> Magics {
-    let mut rng = 0x1234_5678_9ABC_DEF0u64;
-    let mut m = Magics {
-        rook_mask: [0; 64],
-        rook_magic: [0; 64],
-        rook_shift: [0; 64],
-        rook_table: vec![0; 64 * ROOK_STRIDE],
-        bishop_mask: [0; 64],
-        bishop_magic: [0; 64],
-        bishop_shift: [0; 64],
-        bishop_table: vec![0; 64 * BISHOP_STRIDE],
-    };
-    for s in 0..64u8 {
-        let (magic, shift, mask, table) = find_magic(s, &ROOK_DIRS, ROOK_STRIDE, &mut rng);
-        m.rook_mask[s as usize] = mask;
-        m.rook_magic[s as usize] = magic;
-        m.rook_shift[s as usize] = shift;
-        m.rook_table[s as usize * ROOK_STRIDE..(s as usize + 1) * ROOK_STRIDE]
-            .copy_from_slice(&table);
-
-        let (magic, shift, mask, table) = find_magic(s, &BISHOP_DIRS, BISHOP_STRIDE, &mut rng);
-        m.bishop_mask[s as usize] = mask;
-        m.bishop_magic[s as usize] = magic;
-        m.bishop_shift[s as usize] = shift;
-        m.bishop_table[s as usize * BISHOP_STRIDE..(s as usize + 1) * BISHOP_STRIDE]
-            .copy_from_slice(&table);
+#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+fn build_pext_square(s: u8, deltas: &[(i32, i32)]) -> (Bitboard, Vec<Bitboard>) {
+    let mask = mask_for(s, deltas);
+    let bits = mask.count_ones();
+    let size = 1usize << bits;
+    let mut table = vec![0u64; size];
+    for occ in subsets(mask) {
+        let idx = unsafe { std::arch::x86_64::_pext_u64(occ, mask) } as usize;
+        table[idx] = slider_attacks(s, occ, deltas);
     }
-    m
+    (mask, table)
 }
 
-#[inline]
+fn build() -> Magics {
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+
+    let mut rook = [MagicEntry::default(); 64];
+    let mut bishop = [MagicEntry::default(); 64];
+    let mut rook_table = Vec::with_capacity(102_400);
+    let mut bishop_table = Vec::with_capacity(5_248);
+
+    for s in 0..64u8 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        {
+            let (mask, table) = build_pext_square(s, &ROOK_DIRS);
+            rook[s as usize] = MagicEntry {
+                mask,
+                magic: 0,
+                offset: rook_table.len(),
+                shift: 0,
+            };
+            rook_table.extend_from_slice(&table);
+
+            let (mask, table) = build_pext_square(s, &BISHOP_DIRS);
+            bishop[s as usize] = MagicEntry {
+                mask,
+                magic: 0,
+                offset: bishop_table.len(),
+                shift: 0,
+            };
+            bishop_table.extend_from_slice(&table);
+        }
+
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+        {
+            let (magic, shift, mask, table) = find_magic(s, &ROOK_DIRS, &mut rng);
+            rook[s as usize] = MagicEntry {
+                mask,
+                magic,
+                offset: rook_table.len(),
+                shift,
+            };
+            rook_table.extend_from_slice(&table);
+
+            let (magic, shift, mask, table) = find_magic(s, &BISHOP_DIRS, &mut rng);
+            bishop[s as usize] = MagicEntry {
+                mask,
+                magic,
+                offset: bishop_table.len(),
+                shift,
+            };
+            bishop_table.extend_from_slice(&table);
+        }
+    }
+
+    debug_assert_eq!(rook_table.len(), 102_400);
+    debug_assert_eq!(bishop_table.len(), 5_248);
+
+    Magics {
+        rook,
+        bishop,
+        rook_table: rook_table.into_boxed_slice(),
+        bishop_table: bishop_table.into_boxed_slice(),
+    }
+}
+
+#[inline(always)]
 pub fn rook_attacks(s: u8, occ: Bitboard) -> Bitboard {
     magics().rook_attacks(s, occ)
 }
 
-#[inline]
+#[inline(always)]
 pub fn bishop_attacks(s: u8, occ: Bitboard) -> Bitboard {
     magics().bishop_attacks(s, occ)
 }
 
-#[inline]
+#[inline(always)]
 pub fn queen_attacks(s: u8, occ: Bitboard) -> Bitboard {
     let m = magics();
     m.rook_attacks(s, occ) | m.bishop_attacks(s, occ)
@@ -179,18 +235,28 @@ pub fn queen_attacks(s: u8, occ: Bitboard) -> Bitboard {
 impl Magics {
     #[inline(always)]
     pub fn rook_attacks(&self, s: u8, occ: Bitboard) -> Bitboard {
-        let i = s as usize;
-        let idx = ((occ & self.rook_mask[i]).wrapping_mul(self.rook_magic[i])
-            >> self.rook_shift[i]) as usize;
-        self.rook_table[i * ROOK_STRIDE + idx]
+        debug_assert!(s < 64);
+        unsafe {
+            let e = self.rook.get_unchecked(s as usize);
+            #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+            let idx = std::arch::x86_64::_pext_u64(occ, e.mask) as usize;
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+            let idx = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
+            *self.rook_table.get_unchecked(e.offset + idx)
+        }
     }
 
     #[inline(always)]
     pub fn bishop_attacks(&self, s: u8, occ: Bitboard) -> Bitboard {
-        let i = s as usize;
-        let idx = ((occ & self.bishop_mask[i]).wrapping_mul(self.bishop_magic[i])
-            >> self.bishop_shift[i]) as usize;
-        self.bishop_table[i * BISHOP_STRIDE + idx]
+        debug_assert!(s < 64);
+        unsafe {
+            let e = self.bishop.get_unchecked(s as usize);
+            #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+            let idx = std::arch::x86_64::_pext_u64(occ, e.mask) as usize;
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+            let idx = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
+            *self.bishop_table.get_unchecked(e.offset + idx)
+        }
     }
 
     #[inline(always)]

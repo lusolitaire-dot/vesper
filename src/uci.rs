@@ -16,6 +16,11 @@ struct Engine {
     threads: usize,
     multi_pv: usize,
     move_overhead_ms: u64,
+    own_book: bool,
+    book_best_move: bool,
+    book_depth: u16,
+    book: Option<crate::book::PolyglotBook>,
+    chess960: bool,
     search_params: crate::search::SearchParams,
     /// Set while a search is running on the worker thread.
     searching: bool,
@@ -31,6 +36,11 @@ impl Engine {
             threads: 1,
             multi_pv: 1,
             move_overhead_ms: 25,
+            own_book: false,
+            book_best_move: false,
+            book_depth: 20,
+            book: None,
+            chess960: false,
             search_params: crate::search::SearchParams::default(),
             searching: false,
         }
@@ -41,6 +51,7 @@ impl Engine {
         match toks.get(1).copied() {
             Some("startpos") => {
                 self.pos = Position::startpos();
+                self.pos.chess960 = self.chess960;
                 idx = 2;
             }
             Some("fen") => {
@@ -55,6 +66,9 @@ impl Engine {
                     return;
                 }
                 self.pos = Position::from_fen(&fen_parts.join(" "));
+                if self.chess960 {
+                    self.pos.chess960 = true;
+                }
             }
             _ => return,
         }
@@ -115,6 +129,23 @@ impl Engine {
         }
 
         let limits = Self::parse_go(toks);
+        // Consult Polyglot opening book in played games (skip in analysis / ponder / MultiPV).
+        if self.own_book
+            && !limits.infinite
+            && !limits.ponder
+            && self.multi_pv <= 1
+            && self.pos.fullmove <= self.book_depth
+        {
+            if let Some(ref bk) = self.book {
+                if let Some(bm) = bk.probe(&self.pos, self.book_best_move) {
+                    let s = self.pos.format_uci_move(bm);
+                    println!("info string book move {}", s);
+                    println!("bestmove {}", s);
+                    io::stdout().flush().ok();
+                    return;
+                }
+            }
+        }
         PONDERING.store(limits.ponder, Ordering::Release);
         let mut pos = self.pos.clone();
         // Move the real searcher to the worker; it returns through the
@@ -128,9 +159,13 @@ impl Engine {
                 crate::search::set_high_qos();
                 let (mv, _score) = searcher.search(&mut pos, limits);
                 if let Some(pm) = searcher.best_ponder_move() {
-                    println!("bestmove {} ponder {}", mv.to_uci(), pm.to_uci());
+                    println!(
+                        "bestmove {} ponder {}",
+                        pos.format_uci_move(mv),
+                        pos.format_uci_move(pm)
+                    );
                 } else {
-                    println!("bestmove {}", mv.to_uci());
+                    println!("bestmove {}", pos.format_uci_move(mv));
                 }
                 io::stdout().flush().ok();
                 let _ = tx.send(searcher);
@@ -339,8 +374,13 @@ pub fn run() {
                 println!("option name Threads type spin default 1 min 1 max 64");
                 println!("option name MultiPV type spin default 1 min 1 max 64");
                 println!("option name Ponder type check default false");
+                println!("option name OwnBook type check default false");
+                println!("option name BookFile type string default <empty>");
+                println!("option name BookBestMove type check default false");
+                println!("option name BookDepth type spin default 20 min 1 max 100");
                 println!("option name Move Overhead type spin default 25 min 0 max 1000");
                 println!("option name ScreluScale type spin default 160 min 100 max 600");
+                println!("option name UCI_Chess960 type check default false");
                 println!("option name UCI_ShowWDL type check default false");
                 println!("option name SearchParams type string default <defaults>");
                 #[cfg(any(feature = "embed-net", feature = "embed-screlu"))]
@@ -402,6 +442,44 @@ pub fn run() {
                     // Ponder is activated per-search via `go ponder` + `ponderhit`.
                 } else if toks.len() >= 5
                     && toks[1] == "name"
+                    && toks[2] == "OwnBook"
+                    && toks[3] == "value"
+                {
+                    eng.own_book = toks[4] == "true";
+                } else if toks.len() >= 5
+                    && toks[1] == "name"
+                    && toks[2] == "BookBestMove"
+                    && toks[3] == "value"
+                {
+                    eng.book_best_move = toks[4] == "true";
+                } else if toks.len() >= 5
+                    && toks[1] == "name"
+                    && toks[2] == "BookDepth"
+                    && toks[3] == "value"
+                {
+                    if let Ok(v) = toks[4].parse::<u16>() {
+                        eng.book_depth = v.clamp(1, 100);
+                    }
+                } else if toks.len() >= 5
+                    && toks[1] == "name"
+                    && toks[2] == "BookFile"
+                    && toks[3] == "value"
+                {
+                    let path = toks[4..].join(" ");
+                    if path.is_empty() || path == "<empty>" || path == "none" {
+                        eng.book = None;
+                        println!("info string book unloaded");
+                    } else {
+                        match crate::book::PolyglotBook::load(&path) {
+                            Ok(bk) => {
+                                println!("info string book loaded {} ({} entries)", path, bk.len());
+                                eng.book = Some(bk);
+                            }
+                            Err(e) => eprintln!("info string {e}"),
+                        }
+                    }
+                } else if toks.len() >= 5
+                    && toks[1] == "name"
                     && toks[2] == "Threads"
                     && toks[3] == "value"
                 {
@@ -433,6 +511,13 @@ pub fn run() {
                     if let Ok(v) = toks[4].parse::<i32>() {
                         crate::screlu::set_eval_scale(v);
                     }
+                } else if toks.len() >= 5
+                    && toks[1] == "name"
+                    && toks[2] == "UCI_Chess960"
+                    && toks[3] == "value"
+                {
+                    eng.chess960 = toks[4] == "true";
+                    eng.pos.chess960 = eng.chess960;
                 } else if toks.len() >= 5
                     && toks[1] == "name" && toks[2] == "UCI_ShowWDL" && toks[3] == "value"
                 {

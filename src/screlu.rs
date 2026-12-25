@@ -72,6 +72,19 @@ const BUCKET_TABLE: [usize; 64] = make_bucket_table();
 
 // ---------------------------------------------------------------- SIMD kernels
 
+#[inline(always)]
+unsafe fn prefetch_l0_row(ptr: *const i16) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    let _ = ptr;
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum128_epi32(v: std::arch::x86_64::__m128i) -> i32 {
@@ -913,14 +926,20 @@ fn sc_update_inplace_copy_dot_fast(
             let mut a1 = vld1q_s16(d1.add(i + 8));
             let mut a2 = vld1q_s16(d1.add(i + 16));
             let mut a3 = vld1q_s16(d1.add(i + 24));
-            for &idx in subs {
+            for (k, &idx) in subs.iter().enumerate() {
+                if let Some(&next) = subs.get(k + 1) {
+                    prefetch_l0_row(base.add(next * hl + i));
+                }
                 let r = base.add(idx * hl + i);
                 a0 = vsubq_s16(a0, vld1q_s16(r));
                 a1 = vsubq_s16(a1, vld1q_s16(r.add(8)));
                 a2 = vsubq_s16(a2, vld1q_s16(r.add(16)));
                 a3 = vsubq_s16(a3, vld1q_s16(r.add(24)));
             }
-            for &idx in adds {
+            for (k, &idx) in adds.iter().enumerate() {
+                if let Some(&next) = adds.get(k + 1) {
+                    prefetch_l0_row(base.add(next * hl + i));
+                }
                 let r = base.add(idx * hl + i);
                 a0 = vaddq_s16(a0, vld1q_s16(r));
                 a1 = vaddq_s16(a1, vld1q_s16(r.add(8)));
@@ -2773,6 +2792,13 @@ pub fn loaded_info() -> Option<(usize, bool, i32)> {
     Some((net.hl, net.fast_l1, SCRELU_SCALE.load(Ordering::Relaxed)))
 }
 
+#[cold]
+fn grow_nnue_stack(pos: &mut Position, ply: usize) {
+    let target = (ply + 16).max(136);
+    pos.nnue_stack.resize(target, Accumulator::new());
+    pos.nnue_dirty.resize(target, crate::nnue::Dirty::empty());
+}
+
 #[inline]
 pub fn try_evaluate_with_finny(
     pos: &mut Position,
@@ -2780,9 +2806,8 @@ pub fn try_evaluate_with_finny(
     finny: Option<&mut ScreluFinny>,
 ) -> i32 {
     let ply = pos.history.len();
-    while pos.nnue_stack.len() <= ply {
-        pos.nnue_stack.push(Accumulator::new());
-        pos.nnue_dirty.push(crate::nnue::Dirty::empty());
+    if pos.nnue_stack.len() <= ply {
+        grow_nnue_stack(pos, ply);
     }
     net.ensure_and_evaluate(pos, finny)
 }

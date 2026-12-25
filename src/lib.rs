@@ -1,4 +1,5 @@
 pub mod bitboard;
+pub mod book;
 pub mod chromatique;
 pub mod eval;
 pub mod magics;

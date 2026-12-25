@@ -12,7 +12,7 @@ pub const CASTLE_WQ: u8 = 2;
 pub const CASTLE_BK: u8 = 4;
 pub const CASTLE_BQ: u8 = 8;
 
-const fn castling_mask_table() -> [u8; 64] {
+const fn default_castling_mask_table() -> [u8; 64] {
     let mut t = [15u8; 64];
     t[0] = 13; // a1 -> lose white queenside
     t[7] = 14; // h1 -> lose white kingside
@@ -22,7 +22,7 @@ const fn castling_mask_table() -> [u8; 64] {
     t[60] = 3; // e8 -> lose both black
     t
 }
-const CASTLING_MASK: [u8; 64] = castling_mask_table();
+const DEFAULT_CASTLING_MASK: [u8; 64] = default_castling_mask_table();
 
 pub struct Zobrist {
     pub psq: [[u64; 64]; 12],
@@ -110,6 +110,12 @@ pub struct Position {
     /// Incremental per-colour non-pawn keys `[white, black]` (correction-history index).
     pub nonpawn_key: [u64; 2],
     pub king_sq: [u8; 2],
+    /// Starting castling rook square `[color][0 = KS, 1 = QS]`, or `64` if unavailable.
+    pub castle_rook: [[u8; 2]; 2],
+    /// Per-square castling-right loss mask (supports both standard chess and Chess960).
+    pub castling_mask: [u8; 64],
+    /// True when using Chess960 / Fischer Random castling rules & UCI notation.
+    pub chess960: bool,
     pub history: Vec<State>,
     /// Lazily computed NNUE state, one entry per ply from the root (see `nnue`).
     pub nnue_stack: Vec<Accumulator>,
@@ -136,6 +142,9 @@ impl Position {
             pawn_key: 0,
             nonpawn_key: [0; 2],
             king_sq: [0; 2],
+            castle_rook: [[7, 0], [63, 56]],
+            castling_mask: DEFAULT_CASTLING_MASK,
+            chess960: false,
             history: Vec::with_capacity(512),
             nnue_stack: vec![Accumulator::new()],
             nnue_dirty: vec![Dirty::empty()],
@@ -186,16 +195,131 @@ impl Position {
         } else {
             Color::White
         };
+        pos.castle_rook = [[64, 64], [64, 64]];
+        pos.castling_mask = [15u8; 64];
+        pos.chess960 = false;
+        let wk = pos.king_sq[0];
+        let bk = pos.king_sq[1];
         if let Some(cs) = parts.get(2) {
             for c in cs.chars() {
                 match c {
-                    'K' => pos.castling |= CASTLE_WK,
-                    'Q' => pos.castling |= CASTLE_WQ,
-                    'k' => pos.castling |= CASTLE_BK,
-                    'q' => pos.castling |= CASTLE_BQ,
+                    'K' => {
+                        if rank_of(wk) == 0 {
+                            let wr = piece_index(Color::White, ROOK);
+                            for f in ((file_of(wk) + 1)..8).rev() {
+                                let sq = make_sq(f, 0);
+                                if pos.board[sq as usize] == wr {
+                                    pos.castling |= CASTLE_WK;
+                                    pos.castle_rook[0][0] = sq;
+                                    if wk != 4 || sq != 7 {
+                                        pos.chess960 = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    'Q' => {
+                        if rank_of(wk) == 0 {
+                            let wr = piece_index(Color::White, ROOK);
+                            for f in 0..file_of(wk) {
+                                let sq = make_sq(f, 0);
+                                if pos.board[sq as usize] == wr {
+                                    pos.castling |= CASTLE_WQ;
+                                    pos.castle_rook[0][1] = sq;
+                                    if wk != 4 || sq != 0 {
+                                        pos.chess960 = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    'k' => {
+                        if rank_of(bk) == 7 {
+                            let br = piece_index(Color::Black, ROOK);
+                            for f in ((file_of(bk) + 1)..8).rev() {
+                                let sq = make_sq(f, 7);
+                                if pos.board[sq as usize] == br {
+                                    pos.castling |= CASTLE_BK;
+                                    pos.castle_rook[1][0] = sq;
+                                    if bk != 60 || sq != 63 {
+                                        pos.chess960 = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    'q' => {
+                        if rank_of(bk) == 7 {
+                            let br = piece_index(Color::Black, ROOK);
+                            for f in 0..file_of(bk) {
+                                let sq = make_sq(f, 7);
+                                if pos.board[sq as usize] == br {
+                                    pos.castling |= CASTLE_BQ;
+                                    pos.castle_rook[1][1] = sq;
+                                    if bk != 60 || sq != 56 {
+                                        pos.chess960 = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    'A'..='H' => {
+                        let f = (c as u8) - b'A';
+                        let sq = make_sq(f, 0);
+                        if rank_of(wk) == 0 && pos.board[sq as usize] == piece_index(Color::White, ROOK)
+                        {
+                            if f > file_of(wk) {
+                                pos.castling |= CASTLE_WK;
+                                pos.castle_rook[0][0] = sq;
+                                pos.chess960 = true;
+                            } else if f < file_of(wk) {
+                                pos.castling |= CASTLE_WQ;
+                                pos.castle_rook[0][1] = sq;
+                                pos.chess960 = true;
+                            }
+                        }
+                    }
+                    'a'..='h' => {
+                        let f = (c as u8) - b'a';
+                        let sq = make_sq(f, 7);
+                        if rank_of(bk) == 7 && pos.board[sq as usize] == piece_index(Color::Black, ROOK)
+                        {
+                            if f > file_of(bk) {
+                                pos.castling |= CASTLE_BK;
+                                pos.castle_rook[1][0] = sq;
+                                pos.chess960 = true;
+                            } else if f < file_of(bk) {
+                                pos.castling |= CASTLE_BQ;
+                                pos.castle_rook[1][1] = sq;
+                                pos.chess960 = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
+        }
+        if pos.castling & (CASTLE_WK | CASTLE_WQ) != 0 {
+            pos.castling_mask[wk as usize] &= !(CASTLE_WK | CASTLE_WQ);
+        }
+        if pos.castling & CASTLE_WK != 0 {
+            pos.castling_mask[pos.castle_rook[0][0] as usize] &= !CASTLE_WK;
+        }
+        if pos.castling & CASTLE_WQ != 0 {
+            pos.castling_mask[pos.castle_rook[0][1] as usize] &= !CASTLE_WQ;
+        }
+        if pos.castling & (CASTLE_BK | CASTLE_BQ) != 0 {
+            pos.castling_mask[bk as usize] &= !(CASTLE_BK | CASTLE_BQ);
+        }
+        if pos.castling & CASTLE_BK != 0 {
+            pos.castling_mask[pos.castle_rook[1][0] as usize] &= !CASTLE_BK;
+        }
+        if pos.castling & CASTLE_BQ != 0 {
+            pos.castling_mask[pos.castle_rook[1][1] as usize] &= !CASTLE_BQ;
         }
         let ep_sq = match parts.get(3).copied() {
             Some("-") | None => None,
@@ -255,6 +379,19 @@ impl Position {
         s.push(' ');
         if self.castling == 0 {
             s.push('-');
+        } else if self.chess960 {
+            if self.castling & CASTLE_WK != 0 {
+                s.push((b'A' + file_of(self.castle_rook[0][0])) as char);
+            }
+            if self.castling & CASTLE_WQ != 0 {
+                s.push((b'A' + file_of(self.castle_rook[0][1])) as char);
+            }
+            if self.castling & CASTLE_BK != 0 {
+                s.push((b'a' + file_of(self.castle_rook[1][0])) as char);
+            }
+            if self.castling & CASTLE_BQ != 0 {
+                s.push((b'a' + file_of(self.castle_rook[1][1])) as char);
+            }
         } else {
             if self.castling & CASTLE_WK != 0 {
                 s.push('K');
@@ -569,18 +706,20 @@ impl Position {
         let tabs = tables();
         let mag = magics::magics();
 
-        let mut occ = (self.occ[2] ^ bb(from)) | bb(to);
-        let mut r_from_mask = 0u64;
-        if m.is_ep() {
-            occ ^= bb(to ^ 8);
-        } else if m.is_castle() {
-            let (rf, rt) = Self::castle_rooks(to);
-            r_from_mask = bb(rf);
-            occ = (occ ^ r_from_mask) | bb(rt);
-            if mag.rook_attacks(enemy_king, occ) & bb(rt) != 0 {
+        let (occ, r_from_mask) = if m.is_castle() {
+            let (rf, rt) = self.castle_rooks_for(us, to);
+            let occ_after = (self.occ[2] ^ bb(from) ^ bb(rf)) | bb(to) | bb(rt);
+            if mag.rook_attacks(enemy_king, occ_after) & bb(rt) != 0 {
                 return true;
             }
-        }
+            (occ_after, bb(rf))
+        } else {
+            let mut o = (self.occ[2] ^ bb(from)) | bb(to);
+            if m.is_ep() {
+                o ^= bb(to ^ 8);
+            }
+            (o, 0u64)
+        };
 
         // 1. Direct check by the moved / promoted piece on `to`.
         let direct = match pt {
@@ -729,72 +868,99 @@ impl Position {
             return true;
         }
 
-        let mut occ = self.occ[2] ^ (1u64 << from);
+        let mut occ = (self.occ[2] ^ bb(from)) & !bb(to);
         if m.is_ep() {
-            occ ^= 1u64 << (to ^ 8);
+            occ ^= bb(to ^ 8);
         }
-        occ &= !(1u64 << to);
 
+        let wp = self.bb[piece_index(Color::White, PAWN) as usize];
+        let bp = self.bb[piece_index(Color::Black, PAWN) as usize];
+        let knights = self.bb[piece_index(Color::White, KNIGHT) as usize]
+            | self.bb[piece_index(Color::Black, KNIGHT) as usize];
+        let kings = self.bb[piece_index(Color::White, KING) as usize]
+            | self.bb[piece_index(Color::Black, KING) as usize];
+        let queens = self.bb[piece_index(Color::White, QUEEN) as usize]
+            | self.bb[piece_index(Color::Black, QUEEN) as usize];
         let bq = self.bb[piece_index(Color::White, BISHOP) as usize]
             | self.bb[piece_index(Color::Black, BISHOP) as usize]
-            | self.bb[piece_index(Color::White, QUEEN) as usize]
-            | self.bb[piece_index(Color::Black, QUEEN) as usize];
+            | queens;
         let rq = self.bb[piece_index(Color::White, ROOK) as usize]
             | self.bb[piece_index(Color::Black, ROOK) as usize]
-            | self.bb[piece_index(Color::White, QUEEN) as usize]
-            | self.bb[piece_index(Color::Black, QUEEN) as usize];
+            | queens;
 
-        let mut attackers = self.attackers_to(to, occ) & occ;
-        let m = magics::magics();
+        let t = tables();
+        let mag = magics::magics();
+        let to_i = to as usize;
+        let mut attackers = ((t.pawn[Color::Black.idx()][to_i] & wp)
+            | (t.pawn[Color::White.idx()][to_i] & bp)
+            | (t.knight[to_i] & knights)
+            | (t.king[to_i] & kings)
+            | (if bq != 0 { mag.bishop_attacks(to, occ) & bq } else { 0 })
+            | (if rq != 0 { mag.rook_attacks(to, occ) & rq } else { 0 }))
+            & occ;
+
         let mut stm = self.stm;
         let mut res = 1i32;
 
         loop {
             stm = stm.flip();
             attackers &= occ;
-
-            let mut found_pt = None;
-            let mut sq = 0u8;
-            for pt in 0..6 {
-                let bb = attackers & self.bb[piece_index(stm, pt) as usize];
-                if bb != 0 {
-                    found_pt = Some(pt);
-                    sq = bb.trailing_zeros() as u8;
-                    break;
-                }
-            }
-            let Some(pt) = found_pt else {
+            let stm_att = attackers & self.occ[stm.idx()];
+            if stm_att == 0 {
                 break;
+            }
+
+            let base_pc = stm.idx() * 6;
+            let (pt, sq_bb) = {
+                let p = stm_att & self.bb[base_pc + PAWN];
+                if p != 0 {
+                    (PAWN, p & p.wrapping_neg())
+                } else {
+                    let n = stm_att & self.bb[base_pc + KNIGHT];
+                    if n != 0 {
+                        (KNIGHT, n & n.wrapping_neg())
+                    } else {
+                        let b = stm_att & self.bb[base_pc + BISHOP];
+                        if b != 0 {
+                            (BISHOP, b & b.wrapping_neg())
+                        } else {
+                            let r = stm_att & self.bb[base_pc + ROOK];
+                            if r != 0 {
+                                (ROOK, r & r.wrapping_neg())
+                            } else {
+                                let q = stm_att & self.bb[base_pc + QUEEN];
+                                if q != 0 {
+                                    (QUEEN, q & q.wrapping_neg())
+                                } else {
+                                    // Only king left: if opponent still has an attacker,
+                                    // capturing with the king is illegal, so flip back.
+                                    if (attackers & !self.occ[stm.idx()]) != 0 {
+                                        return res != 0;
+                                    }
+                                    return (res ^ 1) != 0;
+                                }
+                            }
+                        }
+                    }
+                }
             };
 
             res ^= 1;
             swap = SEE_VAL[pt] - swap;
             if swap < res {
-                if pt == KING {
-                    let opp = stm.flip();
-                    let opp_bb = self.occ[opp.idx()] & occ;
-                    if attackers & opp_bb != 0 {
-                        res ^= 1;
-                    }
-                }
                 break;
             }
 
-            if pt == KING {
-                let opp = stm.flip();
-                let opp_bb = self.occ[opp.idx()] & occ;
-                if attackers & opp_bb != 0 {
-                    res ^= 1;
-                    break;
+            occ ^= sq_bb;
+            if pt == PAWN || pt == BISHOP || pt == QUEEN {
+                if bq != 0 {
+                    attackers |= mag.bishop_attacks(to, occ) & bq;
                 }
             }
-
-            occ ^= 1u64 << sq;
-            if pt == PAWN || pt == BISHOP || pt == QUEEN {
-                attackers |= m.bishop_attacks(to, occ) & bq;
-            }
             if pt == ROOK || pt == QUEEN {
-                attackers |= m.rook_attacks(to, occ) & rq;
+                if rq != 0 {
+                    attackers |= mag.rook_attacks(to, occ) & rq;
+                }
             }
         }
 
@@ -802,14 +968,71 @@ impl Position {
     }
 
     #[inline]
-    fn castle_rooks(to: u8) -> (u8, u8) {
-        match to {
-            6 => (7, 5),    // O-O white:   h1 -> f1
-            2 => (0, 3),    // O-O-O white: a1 -> d1
-            62 => (63, 61), // O-O black:   h8 -> f8
-            58 => (56, 59), // O-O-O black: a8 -> d8
-            _ => unreachable!(),
+    pub fn castle_rook_sq(&self, us: Color, kingside: bool) -> u8 {
+        self.castle_rook[us.idx()][if kingside { 0 } else { 1 }]
+    }
+
+    #[inline]
+    pub fn castle_dests(us: Color, kingside: bool) -> (u8, u8) {
+        match (us, kingside) {
+            (Color::White, true) => (6, 5),    // g1, f1
+            (Color::White, false) => (2, 3),   // c1, d1
+            (Color::Black, true) => (62, 61),  // g8, f8
+            (Color::Black, false) => (58, 59), // c8, d8
         }
+    }
+
+    #[inline]
+    fn castle_rooks_for(&self, us: Color, to: u8) -> (u8, u8) {
+        let kingside = to == 6 || to == 62;
+        let rf = self.castle_rook_sq(us, kingside);
+        let (_, rt) = Self::castle_dests(us, kingside);
+        (rf, rt)
+    }
+
+    /// Full castling legality check for both standard chess and Chess960
+    /// (including empty king/rook paths, no check on king transit squares,
+    /// and Chess960 pinned-castling-rook check on the final king square).
+    #[inline]
+    pub fn can_castle(&self, us: Color, kingside: bool) -> bool {
+        let right = match (us, kingside) {
+            (Color::White, true) => CASTLE_WK,
+            (Color::White, false) => CASTLE_WQ,
+            (Color::Black, true) => CASTLE_BK,
+            (Color::Black, false) => CASTLE_BQ,
+        };
+        if self.castling & right == 0 {
+            return false;
+        }
+        let k_from = self.king_sq[us.idx()];
+        let r_from = self.castle_rook_sq(us, kingside);
+        if r_from >= 64 {
+            return false;
+        }
+        let (k_to, r_to) = Self::castle_dests(us, kingside);
+        let t = tables();
+
+        let path = t.between[k_from as usize][k_to as usize]
+            | t.between[r_from as usize][r_to as usize]
+            | bb(k_to)
+            | bb(r_to);
+        let occ_without_kr = self.occ[2] ^ bb(k_from) ^ bb(r_from);
+        if (path & occ_without_kr) != 0 {
+            return false;
+        }
+
+        let them = us.flip();
+        let lo = k_from.min(k_to);
+        let hi = k_from.max(k_to);
+        for sq in lo..=hi {
+            if self.is_attacked(sq, them) {
+                return false;
+            }
+        }
+        // Final king safety after king vacates `k_from` and rook moves `r_from -> r_to`
+        // (catches Chess960 pinned castling rook, e.g. `rR1K4`).
+        let occ_after = occ_without_kr | bb(r_to);
+        !self.is_attacked_occ(k_to, them, occ_after)
     }
 
     pub fn make_move(&mut self, m: Move) {
@@ -833,9 +1056,13 @@ impl Position {
         } else {
             to
         };
-        let captured = self.board[cap_sq as usize];
+        let captured = if flag == FLAG_CASTLE {
+            EMPTY
+        } else {
+            self.board[cap_sq as usize]
+        };
 
-        let king_moved = piece_type(pc) == KING || flag == FLAG_CASTLE;
+        let king_moved = piece_type(pc) == KING && from != to;
 
         self.history.push(State {
             castling: self.castling,
@@ -853,23 +1080,28 @@ impl Position {
         }
         self.ep = None;
 
-        if captured != EMPTY {
-            self.remove_piece_z(captured, cap_sq, z);
-        }
-        self.remove_piece_z(pc, from, z);
-        if flag == FLAG_PROMO {
-            self.put_piece_z(piece_index(us, m.promo_pt()), to, z);
-        } else {
-            self.put_piece_z(pc, to, z);
-        }
         if flag == FLAG_CASTLE {
-            let (rf, rt) = Position::castle_rooks(to);
+            let (rf, rt) = self.castle_rooks_for(us, to);
             let rook = piece_index(us, ROOK);
+            // Remove both king and rook before placing both (handles Chess960 overlaps).
+            self.remove_piece_z(pc, from, z);
             self.remove_piece_z(rook, rf, z);
+            self.put_piece_z(pc, to, z);
             self.put_piece_z(rook, rt, z);
+        } else {
+            if captured != EMPTY {
+                self.remove_piece_z(captured, cap_sq, z);
+            }
+            self.remove_piece_z(pc, from, z);
+            if flag == FLAG_PROMO {
+                self.put_piece_z(piece_index(us, m.promo_pt()), to, z);
+            } else {
+                self.put_piece_z(pc, to, z);
+            }
         }
 
-        let new_c = self.castling & CASTLING_MASK[from as usize] & CASTLING_MASK[to as usize];
+        let new_c =
+            self.castling & self.castling_mask[from as usize] & self.castling_mask[to as usize];
         if new_c != self.castling {
             self.zobrist ^=
                 z.castling[self.castling as usize] ^ z.castling[new_c as usize];
@@ -912,20 +1144,29 @@ impl Position {
         };
         let mut changes = [(EMPTY, 0u8, false); 6];
         let mut nch = 0;
-        if captured != EMPTY {
-            changes[nch] = (captured, cap_sq, false);
-            nch += 1;
-        }
-        changes[nch] = (pc, from, false);
-        nch += 1;
-        changes[nch] = (placed, to, true);
-        nch += 1;
         if flag == FLAG_CASTLE {
-            let (rf, rt) = Position::castle_rooks(to);
+            let (rf, rt) = self.castle_rooks_for(us, to);
             let rook = piece_index(us, ROOK);
-            changes[nch] = (rook, rf, false);
+            if from != to {
+                changes[nch] = (pc, from, false);
+                nch += 1;
+                changes[nch] = (pc, to, true);
+                nch += 1;
+            }
+            if rf != rt {
+                changes[nch] = (rook, rf, false);
+                nch += 1;
+                changes[nch] = (rook, rt, true);
+                nch += 1;
+            }
+        } else {
+            if captured != EMPTY {
+                changes[nch] = (captured, cap_sq, false);
+                nch += 1;
+            }
+            changes[nch] = (pc, from, false);
             nch += 1;
-            changes[nch] = (rook, rt, true);
+            changes[nch] = (placed, to, true);
             nch += 1;
         }
         crate::nnue::record_move(
@@ -999,13 +1240,14 @@ impl Position {
         }
 
         if flag == FLAG_CASTLE {
-            let (rf, rt) = Position::castle_rooks(to);
+            let (rf, rt) = self.castle_rooks_for(us, to);
+            let king = piece_index(us, KING);
             let rook = piece_index(us, ROOK);
+            self.remove_piece_nohash(king, to);
             self.remove_piece_nohash(rook, rt);
+            self.put_piece_nohash(king, from);
             self.put_piece_nohash(rook, rf);
-        }
-
-        if flag == FLAG_PROMO {
+        } else if flag == FLAG_PROMO {
             self.remove_piece_nohash(piece_index(us, m.promo_pt()), to);
             self.put_piece_nohash(piece_index(us, PAWN), from);
         } else {
@@ -1064,16 +1306,78 @@ impl Position {
         out
     }
 
+    /// Format a move in UCI notation. In Chess960 mode, castling uses
+    /// king-from to rook-from (`e1h1`, `b1a1`, etc.); in standard chess,
+    /// castling uses king-from to king-to (`e1g1`).
+    pub fn format_uci_move(&self, m: Move) -> String {
+        if self.chess960 && m.is_castle() {
+            let us = if m.to() < 8 {
+                Color::White
+            } else {
+                Color::Black
+            };
+            let ks = m.to() == 6 || m.to() == 62;
+            let rf = self.castle_rook_sq(us, ks);
+            if rf < 64 {
+                return format!("{}{}", square_name(m.from()), square_name(rf));
+            }
+        }
+        m.to_uci()
+    }
+
     pub fn parse_uci_move(&self, s: &str) -> Option<Move> {
         let mut ml = MoveList::new();
         self.generate_pseudo(&mut ml);
+        // Primary match in the active mode's canonical UCI formatting.
         for i in 0..ml.len {
             let m = ml.get(i);
-            if m.to_uci() == s {
+            if self.format_uci_move(m) == s {
                 return Some(m);
             }
         }
+        // Fallback: accept alternate castling notation (standard `e1g1` in 960
+        // or king-to-rook `e1h1` in standard chess).
+        for i in 0..ml.len {
+            let m = ml.get(i);
+            if m.is_castle() {
+                if m.to_uci() == s {
+                    return Some(m);
+                }
+                let us = if m.to() < 8 {
+                    Color::White
+                } else {
+                    Color::Black
+                };
+                let ks = m.to() == 6 || m.to() == 62;
+                let rf = self.castle_rook_sq(us, ks);
+                if rf < 64 && format!("{}{}", square_name(m.from()), square_name(rf)) == s {
+                    return Some(m);
+                }
+            }
+        }
         None
+    }
+
+    /// Stockfish-style total material count for WDL calibration:
+    /// `pawns + 3*knights + 3*bishops + 5*rooks + 9*queens` (max 78 at startpos).
+    #[inline]
+    pub fn wdl_material(&self) -> i32 {
+        let p = (self.bb[piece_index(Color::White, PAWN) as usize]
+            | self.bb[piece_index(Color::Black, PAWN) as usize])
+            .count_ones() as i32;
+        let n = (self.bb[piece_index(Color::White, KNIGHT) as usize]
+            | self.bb[piece_index(Color::Black, KNIGHT) as usize])
+            .count_ones() as i32;
+        let b = (self.bb[piece_index(Color::White, BISHOP) as usize]
+            | self.bb[piece_index(Color::Black, BISHOP) as usize])
+            .count_ones() as i32;
+        let r = (self.bb[piece_index(Color::White, ROOK) as usize]
+            | self.bb[piece_index(Color::Black, ROOK) as usize])
+            .count_ones() as i32;
+        let q = (self.bb[piece_index(Color::White, QUEEN) as usize]
+            | self.bb[piece_index(Color::Black, QUEEN) as usize])
+            .count_ones() as i32;
+        p + 3 * n + 3 * b + 5 * r + 9 * q
     }
 
     // ---------------------------------------------------------------- search support

@@ -71,7 +71,7 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 
 ## Architecture
 
-- **Board & Movegen:** Bitboards, deterministic runtime magic bitboards, 16-bit packed moves, incremental Zobrist hashing, lazy `MaybeUninit` move lists.
+- **Board & Movegen:** Bitboards, compact offset magic bitboards (with x86-64 `BMI2 PEXT` hardware path), zero-magic bitboard pin/legality & check detection (`is_legal_fast` / `gives_check_fast`), dedicated check-evasion movegen (`generate_evasions`), full **Chess960 (Fischer Random)** support, 16-bit packed moves, incremental Zobrist hashing, lazy `MaybeUninit` move lists.
 - **Search (`src/search.rs`):**
   - Iterative-deepening PVS with aspiration windows and root PVS at all depths (NNUE mode)
   - Transposition table (64-byte 4-entry buckets) with aging and `tt_pv`
@@ -85,8 +85,8 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
   - Lazy SMP with staggered helper depth schedules, subtle parameter diversity, best-thread voting, and macOS P-core QoS hints
 - **Evaluation (`src/screlu.rs`):**
   - Original Bullet-trained `(768×10hm → HL)×2 → SCReLU → 8` architecture
-  - Auto-detects **`HL = 768` (`11.3 MB`)**, **`HL = 1024` (`15.0 MB`)**, and **`HL = 1536` (`22.6 MB`)**
-  - Dual AArch64 NEON kernels (overflow-free fast `vmulq_s16` + `vmlal_s16` when `max(|l1w|) ≤ 128`, safe `i32` fallback otherwise)
+  - Auto-detects **`HL = 768` (`11.3 MB`)**, **`HL = 1024` (`15.0 MB`)**, **`HL = 1536` (`22.6 MB`)**, and **`HL = 2048` (`30.1 MB`)**
+  - Dual AArch64 NEON, 4×-unrolled x86-64 AVX-512BW, AVX2, and fused SSE2 kernels (overflow-free fast `i16` path when `max(|l1w|) ≤ 128`, safe `i32` fallback otherwise)
   - Per-bucket Finny accumulator cache (`40` entries) for near-free king moves & bucket flips
   - Training notebooks included in `tools/train_tempest_screlu_*_colab.ipynb`
 
@@ -120,11 +120,19 @@ cargo test --release
 | Option | Type | Default | Notes |
 |---|---|---:|---|
 | `Hash` | spin | `16` | Transposition table size in MB (`1..2048`) |
-| `Threads` | spin | `1` | Lazy SMP worker count (`1..8`) |
+| `Clear Hash` | button | — | Clear transposition table and search histories |
+| `Threads` | spin | `1` | Lazy SMP worker count (`1..64`) |
+| `MultiPV` | spin | `1` | Report top `N` principal variations (`1..64`) |
+| `Ponder` | check | `false` | Support `go ponder`, `ponderhit`, and `bestmove X ponder Y` |
+| `OwnBook` | check | `false` | Enable native Polyglot `.bin` opening book |
+| `BookFile` | string | `<empty>` | Path to Polyglot `.bin` opening book |
+| `BookBestMove` | check | `false` | Play highest-weight book move (`false` = weighted random) |
+| `BookDepth` | spin | `20` | Maximum fullmove number to consult the opening book (`1..100`) |
 | `Move Overhead` | spin | `25` | Time-management buffer in ms (`0..1000`) |
-| `EvalFile` | string | `<embedded>` / `<empty>` | Path to a SCReLU `.bin` net (`HL = 768/1024/1536`) |
+| `EvalFile` | string | `<embedded>` / `<empty>` | Path to a SCReLU `.bin` net (`HL = 768/1024/1536/2048`) |
 | `ScreluScale` | spin | `160` | Output centipawn scale (`100..600`) |
-| `UCI_ShowWDL` | check | `false` | Emit `wdl W D L` in `info` lines |
+| `UCI_Chess960` | check | `false` | Fischer Random Chess (X-FEN / Shredder-FEN, king-to-rook castling) |
+| `UCI_ShowWDL` | check | `false` | Emit calibrated material-aware `wdl W D L` in `info` lines |
 | `SearchParams` | string | `<defaults>` | Override search parameters (for SPRT/SPSA tuning) |
 
 **Vesper 1.1.0** ships with `v3` SPSA-tuned parameters baked directly into `SearchParams::default()` (`rfp_mult=69, rfp_improving=39, razor_mult=451, probcut_margin=215, qs_delta=195, futility_base=94, futility_mult=108, lmp_base=348, lmr_base=112, lmr_div=199, nmp_base=34, nmp_eval_div=156, asp_delta=21, corr_scale=86, cut_lmr=2204, screlu_scale=160`).

@@ -110,3 +110,108 @@ fn make_unmake_restores_state() {
         walk(&mut pos, 3);
     }
 }
+
+/// Chess960 (Fischer Random) perft suite cross-verified against Stockfish 19.
+/// Covers X-FEN, Shredder-FEN, king-already-on-destination (`k_from == k_to`),
+/// pinned castling rook (`rR1K4`), and king-rook swap/overlap geometry.
+#[test]
+fn chess960_perft_suite() {
+    let cases: &[(&str, &str, u32, u64)] = &[
+        (
+            "960-start-0",
+            "bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w KQkq - 0 1",
+            4,
+            201_143,
+        ),
+        (
+            "960-shredder",
+            "rkbqnbnr/pppppppp/8/8/8/8/PPPPPPPP/RKBQNBNR w HAha - 0 1",
+            4,
+            199_341,
+        ),
+        (
+            "960-k_eq_dest",
+            "2r1k2r/8/8/8/8/8/8/5RKR w FKcf - 0 1",
+            4,
+            191_225,
+        ),
+        (
+            "960-pin-rook",
+            "4k3/8/8/8/8/8/8/rR1K4 w B - 0 1",
+            4,
+            18_483,
+        ),
+        (
+            "960-swap-kr",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w HAha - 0 1",
+            3,
+            97_862,
+        ),
+        (
+            "960-complex",
+            "1rqbkrbn/1ppppp1p/1n6/p1N3p1/8/2P4P/PP1PPPP1/1RQBKRBN w FBfb - 0 1",
+            4,
+            287_739,
+        ),
+    ];
+
+    for &(name, fen, depth, expected) in cases {
+        let mut pos = Position::from_fen(fen);
+        assert!(pos.chess960, "{} should auto-enable chess960", name);
+        let before = pos.fen();
+        let before_hash = pos.zobrist;
+        let got = perft(&mut pos, depth);
+        assert_eq!(
+            got, expected,
+            "{} depth {}: got {} expected {}",
+            name, depth, got, expected
+        );
+        assert_eq!(pos.fen(), before, "{} fen not restored", name);
+        assert_eq!(pos.zobrist, before_hash, "{} zobrist not restored", name);
+    }
+
+    // Verify Chess960 UCI king-to-rook formatting, `k_from == k_to`, and king-rook swap.
+    let mut pos = Position::from_fen("4k3/8/8/8/8/8/8/R5KR w HA - 0 1");
+    let oo = pos.parse_uci_move("g1h1").expect("960 O-O g1h1");
+    assert!(oo.is_castle());
+    assert_eq!(pos.format_uci_move(oo), "g1h1");
+    let ooo = pos.parse_uci_move("g1a1").expect("960 O-O-O g1a1");
+    assert!(ooo.is_castle());
+    assert_eq!(pos.format_uci_move(ooo), "g1a1");
+    pos.make_move(oo);
+    assert_eq!(
+        pos.board[6],
+        tempest::types::piece_index(tempest::types::Color::White, tempest::types::KING)
+    );
+    assert_eq!(
+        pos.board[5],
+        tempest::types::piece_index(tempest::types::Color::White, tempest::types::ROOK)
+    );
+    pos.unmake_move(oo);
+    assert_eq!(
+        pos.board[6],
+        tempest::types::piece_index(tempest::types::Color::White, tempest::types::KING)
+    );
+    assert_eq!(
+        pos.board[7],
+        tempest::types::piece_index(tempest::types::Color::White, tempest::types::ROOK)
+    );
+
+    // King-rook exact swap: K on f1, R on g1 -> O-O (`f1g1`) swaps them to R on f1, K on g1.
+    let mut swap_pos = Position::from_fen("4k3/8/8/8/8/8/8/5KR1 w G - 0 1");
+    let swap_oo = swap_pos.parse_uci_move("f1g1").expect("960 swap f1g1");
+    assert!(swap_oo.is_castle());
+    assert_eq!(swap_pos.format_uci_move(swap_oo), "f1g1");
+    let before_fen = swap_pos.fen();
+    swap_pos.make_move(swap_oo);
+    assert_eq!(
+        swap_pos.board[6],
+        tempest::types::piece_index(tempest::types::Color::White, tempest::types::KING)
+    );
+    assert_eq!(
+        swap_pos.board[5],
+        tempest::types::piece_index(tempest::types::Color::White, tempest::types::ROOK)
+    );
+    swap_pos.unmake_move(swap_oo);
+    assert_eq!(swap_pos.fen(), before_fen);
+}

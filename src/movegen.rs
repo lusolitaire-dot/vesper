@@ -211,42 +211,14 @@ impl Position {
         }
 
         // ---- castling ---------------------------------------------------
-        // The filter cannot detect castling out of or through check, so all
-        // three squares are verified here.
-        if us == Color::White {
-            if self.castling & CASTLE_WK != 0
-                && occ_all & (bb(5) | bb(6)) == 0
-                && !self.is_attacked(4, them)
-                && !self.is_attacked(5, them)
-                && !self.is_attacked(6, them)
-            {
-                ml.push(Move::with_flag(4, 6, FLAG_CASTLE));
-            }
-            if self.castling & CASTLE_WQ != 0
-                && occ_all & (bb(1) | bb(2) | bb(3)) == 0
-                && !self.is_attacked(4, them)
-                && !self.is_attacked(3, them)
-                && !self.is_attacked(2, them)
-            {
-                ml.push(Move::with_flag(4, 2, FLAG_CASTLE));
-            }
-        } else {
-            if self.castling & CASTLE_BK != 0
-                && occ_all & (bb(61) | bb(62)) == 0
-                && !self.is_attacked(60, them)
-                && !self.is_attacked(61, them)
-                && !self.is_attacked(62, them)
-            {
-                ml.push(Move::with_flag(60, 62, FLAG_CASTLE));
-            }
-            if self.castling & CASTLE_BQ != 0
-                && occ_all & (bb(57) | bb(58) | bb(59)) == 0
-                && !self.is_attacked(60, them)
-                && !self.is_attacked(59, them)
-                && !self.is_attacked(58, them)
-            {
-                ml.push(Move::with_flag(60, 58, FLAG_CASTLE));
-            }
+        // Full legality (transit checks, path, Chess960 pinned rook) is
+        // verified here because make/unmake alone cannot catch transit checks.
+        let (ks_to, qs_to) = if us == Color::White { (6, 2) } else { (62, 58) };
+        if self.can_castle(us, true) {
+            ml.push(Move::with_flag(ksq, ks_to, FLAG_CASTLE));
+        }
+        if self.can_castle(us, false) {
+            ml.push(Move::with_flag(ksq, qs_to, FLAG_CASTLE));
         }
     }
 
@@ -377,7 +349,6 @@ impl Position {
     /// complement of `generate_captures` relative to `generate_pseudo`.
     pub fn generate_quiets(&self, ml: &mut MoveList) {
         let us = self.stm;
-        let them = us.flip();
         let occ_all = self.occ[2];
         let empty = !occ_all;
         let t = tables();
@@ -458,40 +429,12 @@ impl Position {
         }
 
         // ---- castling -------------------------------------------------
-        if us == Color::White {
-            if self.castling & CASTLE_WK != 0
-                && occ_all & (bb(5) | bb(6)) == 0
-                && !self.is_attacked(4, them)
-                && !self.is_attacked(5, them)
-                && !self.is_attacked(6, them)
-            {
-                ml.push(Move::with_flag(4, 6, FLAG_CASTLE));
-            }
-            if self.castling & CASTLE_WQ != 0
-                && occ_all & (bb(1) | bb(2) | bb(3)) == 0
-                && !self.is_attacked(4, them)
-                && !self.is_attacked(3, them)
-                && !self.is_attacked(2, them)
-            {
-                ml.push(Move::with_flag(4, 2, FLAG_CASTLE));
-            }
-        } else {
-            if self.castling & CASTLE_BK != 0
-                && occ_all & (bb(61) | bb(62)) == 0
-                && !self.is_attacked(60, them)
-                && !self.is_attacked(61, them)
-                && !self.is_attacked(62, them)
-            {
-                ml.push(Move::with_flag(60, 62, FLAG_CASTLE));
-            }
-            if self.castling & CASTLE_BQ != 0
-                && occ_all & (bb(57) | bb(58) | bb(59)) == 0
-                && !self.is_attacked(60, them)
-                && !self.is_attacked(59, them)
-                && !self.is_attacked(58, them)
-            {
-                ml.push(Move::with_flag(60, 58, FLAG_CASTLE));
-            }
+        let (ks_to, qs_to) = if us == Color::White { (6, 2) } else { (62, 58) };
+        if self.can_castle(us, true) {
+            ml.push(Move::with_flag(ksq, ks_to, FLAG_CASTLE));
+        }
+        if self.can_castle(us, false) {
+            ml.push(Move::with_flag(ksq, qs_to, FLAG_CASTLE));
         }
     }
 
@@ -682,49 +625,27 @@ impl Position {
         }
         let us = self.stm;
         let them = us.flip();
-        let dst = self.board[to as usize];
-        if dst != EMPTY && piece_color(dst) == us {
-            return false;
-        }
         let pt = piece_type(pc);
         let occ_all = self.occ[2];
         let tabs = tables();
 
+        // Check castling BEFORE rejecting friendly destination squares because
+        // in Chess960 `to` can equal `king_from` or `rook_from`!
         if m.is_castle() {
-            if pt != KING || dst != EMPTY {
+            if pt != KING {
                 return false;
             }
-            return match (us, from, to) {
-                (Color::White, 4, 6) => {
-                    self.castling & CASTLE_WK != 0
-                        && occ_all & (bb(5) | bb(6)) == 0
-                        && !self.is_attacked(4, them)
-                        && !self.is_attacked(5, them)
-                        && !self.is_attacked(6, them)
-                }
-                (Color::White, 4, 2) => {
-                    self.castling & CASTLE_WQ != 0
-                        && occ_all & (bb(1) | bb(2) | bb(3)) == 0
-                        && !self.is_attacked(4, them)
-                        && !self.is_attacked(3, them)
-                        && !self.is_attacked(2, them)
-                }
-                (Color::Black, 60, 62) => {
-                    self.castling & CASTLE_BK != 0
-                        && occ_all & (bb(61) | bb(62)) == 0
-                        && !self.is_attacked(60, them)
-                        && !self.is_attacked(61, them)
-                        && !self.is_attacked(62, them)
-                }
-                (Color::Black, 60, 58) => {
-                    self.castling & CASTLE_BQ != 0
-                        && occ_all & (bb(57) | bb(58) | bb(59)) == 0
-                        && !self.is_attacked(60, them)
-                        && !self.is_attacked(59, them)
-                        && !self.is_attacked(58, them)
-                }
-                _ => false,
+            let ks = match (us, to) {
+                (Color::White, 6) | (Color::Black, 62) => true,
+                (Color::White, 2) | (Color::Black, 58) => false,
+                _ => return false,
             };
+            return from == self.king_sq[us.idx()] && self.can_castle(us, ks);
+        }
+
+        let dst = self.board[to as usize];
+        if dst != EMPTY && piece_color(dst) == us {
+            return false;
         }
 
         if m.is_ep() {
@@ -887,12 +808,15 @@ mod tests {
             let mut pos = Position::from_fen(fen);
             verify_node(&mut pos, 1, fen);
         }
-        // Exhaustive recursive validation across ~50k+ reachable positions (pins, checks, EP, promos, castling)
+        // Exhaustive recursive validation across ~50k+ reachable positions (pins, checks, EP, promos, castling, Chess960)
         for (fen, d) in [
             ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 3),
             ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 4),
             ("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 3),
             ("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", 3),
+            ("2r1k2r/8/8/8/8/8/8/5RKR w FKcf - 0 1", 3),
+            ("4k3/8/8/8/8/8/8/rR1K4 w B - 0 1", 3),
+            ("1rqbkrbn/1ppppp1p/1n6/p1N3p1/8/2P4P/PP1PPPP1/1RQBKRBN w FBfb - 0 1", 3),
         ] {
             let mut pos = Position::from_fen(fen);
             verify_node(&mut pos, d, fen);

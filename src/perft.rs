@@ -36,7 +36,7 @@ pub fn divide(pos: &mut Position, depth: u32) -> u64 {
         if !pos.in_check(pos.stm.flip()) {
             let n = if depth <= 1 { 1 } else { perft(pos, depth - 1) };
             total += n;
-            legal.push((m.to_uci(), n));
+            legal.push((pos.format_uci_move(m), n));
         }
         pos.unmake_move(m);
     }

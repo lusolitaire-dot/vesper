@@ -104,3 +104,57 @@ fn see_handles_xrays_and_bad_captures() {
     assert!(!pos2.see_ge(qxd5, -700));
     assert!(pos2.see_ge(qxd5, -800));
 }
+
+#[test]
+fn wdl_model_symmetry_monotonicity_and_material() {
+    use tempest::search::wdl_from_score;
+
+    // Exact symmetry at 0 cp across all material counts.
+    for m in [10, 17, 35, 58, 78, 90] {
+        let (w, d, l) = wdl_from_score(0, m);
+        assert_eq!(w + d + l, 1000);
+        assert_eq!(w, l, "WDL must be symmetric at 0 cp (m={m})");
+        assert!(d > 500, "equal position should have strong draw mass (m={m}, d={d})");
+    }
+
+    // Score sign reflection: W(+v) == L(-v).
+    for cp in [50, 100, 160, 300] {
+        let (wp, dp, lp) = wdl_from_score(cp, 58);
+        let (wm, dm, lm) = wdl_from_score(-cp, 58);
+        assert_eq!((wp, dp, lp), (lm, dm, wm));
+    }
+
+    // Monotonicity in score.
+    let mut prev_w = -1;
+    for cp in [-400, -160, 0, 100, 160, 300, 600] {
+        let (w, d, l) = wdl_from_score(cp, 58);
+        assert_eq!(w + d + l, 1000);
+        assert!(w >= prev_w, "W must increase monotonically with score");
+        prev_w = w;
+    }
+
+    // Material sensitivity: endgame at 0 cp is tighter/drawier than full-board opening.
+    let (_, d_end, _) = wdl_from_score(0, 17);
+    let (_, d_open, _) = wdl_from_score(0, 78);
+    assert!(d_end > d_open, "endgame equal draw rate ({d_end}) should exceed opening ({d_open})");
+
+    // Mate scores saturate cleanly to 1000/0/0 and 0/0/1000.
+    assert_eq!(wdl_from_score(MATE_IN_MAX, 58), (1000, 0, 0));
+    assert_eq!(wdl_from_score(-MATE_IN_MAX, 58), (0, 0, 1000));
+}
+
+#[test]
+fn chess960_search_smoke() {
+    let mut pos = Position::from_fen("bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w KQkq - 0 1");
+    assert!(pos.chess960);
+    let mut s = Searcher::new(16);
+    let (mv, score) = s.search(
+        &mut pos,
+        Limits {
+            depth: Some(6),
+            ..Default::default()
+        },
+    );
+    assert_ne!(mv, tempest::types::Move::NULL);
+    assert!(score.abs() < 400, "unexpected 960 startpos score {score}");
+}
