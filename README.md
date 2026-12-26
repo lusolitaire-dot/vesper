@@ -8,7 +8,7 @@
 
 - **Authors:** lusolitaire-dot & Antigravity
 - **License:** GPL-3.0-only
-- **Latest Release:** **Vesper 1.1.0** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (AVX-512/AVX2)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+44.2 Elo** over `v1.0` via SPRT)
+- **Latest Release:** **Vesper 1.2.0** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (AVX-512/AVX2)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+34.3 Elo** over `v1.1` via timed SPRT, **40.2% / −69 Elo** vs official Stockfish 15 over 300 games) + optional `v4-2048x10hm` (`HL = 2048`, 30.1 MB) analysis net!
 
 ---
 
@@ -47,6 +47,10 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 ### Strength
 | Matchup | Format | Result | Elo |
 |---|---|---|---:|
+| **Vesper 1.2 (`v3-1536`)** vs Vesper 1.1 (`v3-1536` baseline) | `1T 25ms/move` (600g SPRT) | `329.5/600` (`54.9%`, `LLR=+5.07`) | **`+34.3`** |
+| **Vesper 1.2 (`v3-1536`)** vs **Official Stockfish 15** | `1T 50ms/move` (300g, M6) | `120.5/300` (`40.2%`, `28%` draws) | **`−69.2`** *(~3480–3500)* |
+| **Vesper 1.2 (`v4-600`, `HL=2048`)** vs **Official Stockfish 15** | `1T 50ms/move` (300g, M6) | `114.5/300` (`38.2%`, `27%` draws) | `−83.8` |
+| **Vesper 1.2 (`v4-600`, `HL=2048`)** vs `v3-1536` (equal nodes) | `1T 25k` nodes (1,600g SPRT) | `817.5/1600` (`51.1%`) | **`+7.6`** *(33/36 GM tactics)* |
 | **Vesper `v3` SPSA** vs `v2` SPSA (on `v3-320`) | `1T 25k` nodes (600g SPRT) | `328.0/600` (`54.7%`, `LLR=-3.68`) | **`+32.5`** |
 | **Vesper `v3-320` (`HL=1536`)** vs `v2-200` (`HL=1024`) | `1T 25k` nodes (800g SPRT) | `413.5/800` (`51.7%`, `LLR=-2.08`) | **`+11.7`** |
 | **Vesper 1.1 (`v3-320`)** vs Vesper + SF15 net (2 matches combined) | `4T 6+0.06` (128g) | `+22 =65 -41` (`54.5/128`, `0` flags) | `−52.0` |
@@ -135,7 +139,7 @@ cargo test --release
 | `UCI_ShowWDL` | check | `false` | Emit calibrated material-aware `wdl W D L` in `info` lines |
 | `SearchParams` | string | `<defaults>` | Override search parameters (for SPRT/SPSA tuning) |
 
-**Vesper 1.1.0** ships with `v3` SPSA-tuned parameters baked directly into `SearchParams::default()` (`rfp_mult=69, rfp_improving=39, razor_mult=451, probcut_margin=215, qs_delta=195, futility_base=94, futility_mult=108, lmp_base=348, lmr_base=112, lmr_div=199, nmp_base=34, nmp_eval_div=156, asp_delta=21, corr_scale=86, cut_lmr=2204, screlu_scale=160`).
+**Vesper 1.2.0** ships with `v3` SPSA-tuned defaults plus SPRT-verified `skip_quiets_lmp=1` (+11.5 Elo), `lin_cap_see=1` (+7.2 Elo), and `endgame_scale=1` (+3.6 Elo) baked directly into `SearchParams::default()`, along with specialized NEON / AVX-512BW / AVX2 Finny & multi-ply SCReLU kernels (**2.58M 1T NPS** on Apple M6), full `UCI_Chess960`, calibrated `UCI_ShowWDL`, native Polyglot opening books, `MultiPV` (`1..64`), `Ponder`, `go searchmoves` / `go mate`, Lemire exact-MB TT (`16 GB` max), and the zero-dependency offline **Vesper Studio** web GUI (`tools/vesper_studio.py`).
 
 ---
 

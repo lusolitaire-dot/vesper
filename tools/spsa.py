@@ -27,22 +27,23 @@ from sf_eval import Engine  # noqa: E402
 NET = "tools/nets/nn-6877cd24400e.nnue"
 
 # name -> (default, perturbation_scale, min, max)
+# Starting from Checkpoint 7 defaults with anti-overpruning floors/ceilings.
 PARAMS = {
-    "rfp_mult":       (78,   14,  30,   220),
-    "rfp_improving":  (51,   12,   0,   160),
-    "razor_mult":     (457,  70, 150,  1100),
-    "probcut_margin": (206,  35,  80,   550),
-    "qs_delta":       (196,  40,  50,   550),
-    "futility_base":  (112,  24,  10,   350),
-    "futility_mult":  (98,   18,  20,   260),
-    "lmp_base":       (343,  45, 100,   750),
-    "lmr_base":       (114,  18,  20,   240),
-    "lmr_div":        (164,  22, 100,   360),
-    "nmp_base":       (31,    5,  15,    55),
-    "nmp_eval_div":   (150,  30,  60,   450),
-    "asp_delta":      (18,    4,   6,    60),
-    "corr_scale":     (106,  18,  25,   220),
-    "cut_lmr":        (2218, 256, 512, 3584),
+    "rfp_mult":       (69,   12,  55,   180),
+    "rfp_improving":  (39,   10,   0,   140),
+    "razor_mult":     (451,  65, 220,   950),
+    "probcut_margin": (215,  32, 110,   500),
+    "qs_delta":       (195,  36,  80,   500),
+    "futility_base":  (94,   20,  60,   320),
+    "futility_mult":  (108,  16,  65,   240),
+    "lmp_base":       (348,  40, 220,   700),
+    "lmr_base":       (112,  14,  40,   160),
+    "lmr_div":        (199,  20, 145,   360),
+    "nmp_base":       (34,    4,  20,    42),
+    "nmp_eval_div":   (156,  28,  80,   420),
+    "asp_delta":      (21,    4,   8,    55),
+    "corr_scale":     (86,   16,  25,   200),
+    "cut_lmr":        (2204, 220, 768, 2816),
 }
 NAMES = list(PARAMS)
 
@@ -58,7 +59,8 @@ class WorkerPair:
         for e in (self.a, self.b):
             e.send("setoption name Threads value 1")
             e.send(f"setoption name Hash value {hash_mb}")
-            e.send(f"setoption name EvalFile value {net_path}")
+            if net_path:
+                e.send(f"setoption name EvalFile value {net_path}")
             e.send("isready")
 
     def set_params(self, plus_kv, minus_kv):
@@ -133,7 +135,7 @@ def main():
 
     params = dict(PARAMS)
     if args.tune_scale:
-        params["screlu_scale"] = (175, 16, 110, 260)
+        params["screlu_scale"] = (160, 14, 120, 220)
     names = list(params)
 
     def fmt_kv(th):

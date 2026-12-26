@@ -40,7 +40,8 @@ def make_engine(path, params, hash_mb, label, net=NET):
     eng = Engine(path, label)
     eng.send("setoption name Threads value 1")
     eng.send(f"setoption name Hash value {hash_mb}")
-    eng.send(f"setoption name EvalFile value {net}")
+    if net:
+        eng.send(f"setoption name EvalFile value {net}")
     if params:
         eng.send(f"setoption name SearchParams value {params}")
     eng.send("isready")
