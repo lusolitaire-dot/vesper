@@ -45,6 +45,10 @@ jobs:
             asset: vesper-linux-x86_64-avx2
             bin: target/release/vesper
             rustflags: -C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt
+          - os: ubuntu-24.04-arm
+            asset: vesper-linux-arm64
+            bin: target/release/vesper
+            rustflags: -C target-feature=+neon
           - os: macos-latest
             asset: vesper-macos-arm64
             bin: target/release/vesper
