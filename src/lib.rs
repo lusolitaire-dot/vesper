@@ -4,6 +4,7 @@ pub mod chromatique;
 pub mod eval;
 pub mod magics;
 pub mod mcts;
+pub mod mcts_value;
 pub mod movegen;
 pub mod nnue;
 pub mod patricia;

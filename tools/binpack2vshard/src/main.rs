@@ -325,12 +325,91 @@ fn convert_binpack_policy(in_path: &str, out_path: &str, max_pos: usize, stride:
     );
 }
 
+fn convert_binpack_mcts_value(
+    in_path: &str,
+    out_dir: &str,
+    max_pos: usize,
+    shard_size: usize,
+    stride: usize,
+) {
+    fs::create_dir_all(out_dir).expect("create out_dir");
+    let file = File::open(in_path).expect("open binpack");
+    let mut reader = CompressedTrainingDataEntryReader::new(file).expect("init binpack reader");
+
+    let t0 = Instant::now();
+    let mut total_read = 0usize;
+    let mut total_written = 0usize;
+    let mut shard_idx = 0usize;
+    let mut in_shard = 0usize;
+    let stride = stride.max(1);
+
+    let open_shard = |idx: usize| -> BufWriter<File> {
+        let p = Path::new(out_dir).join(format!("mcts_shard_{:04}.vshard", idx));
+        BufWriter::with_capacity(4 * 1024 * 1024, File::create(p).expect("create shard"))
+    };
+    let mut writer = open_shard(shard_idx);
+
+    while reader.has_next() {
+        let e = reader.next();
+        total_read += 1;
+        if total_read % stride != 0 {
+            continue;
+        }
+        // UNFILTERED for MCTS-native value training: intentionally KEEP captures,
+        // checks, promotions, and tactical mid-exchange positions so 0-ply MCTS
+        // leaves learn tactical truth directly without needing QSearch!
+        if e.ply < 6 || e.score.abs() > 10_000 {
+            continue;
+        }
+        let wdl: u8 = match e.result {
+            r if r > 0 => 2,
+            r if r < 0 => 0,
+            _ => 1,
+        };
+        if let Some(rec) = encode_sf_pos(&e.pos, e.score, wdl) {
+            writer.write_all(rec.as_bytes()).expect("write rec");
+            total_written += 1;
+            in_shard += 1;
+            if in_shard >= shard_size {
+                writer.flush().unwrap();
+                shard_idx += 1;
+                in_shard = 0;
+                writer = open_shard(shard_idx);
+            }
+            if total_written % 2_000_000 == 0 {
+                let dt = t0.elapsed().as_secs_f64();
+                eprintln!(
+                    "mcts-val: read {:>10} | kept {:>10} ({:.1}%) | {:.0}k kept/s",
+                    total_read,
+                    total_written,
+                    100.0 * total_written as f64 / total_read as f64,
+                    total_written as f64 / dt / 1000.0
+                );
+            }
+            if max_pos > 0 && total_written >= max_pos {
+                break;
+            }
+        }
+    }
+    writer.flush().unwrap();
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "Done MCTS value shards: read {} -> kept {} unfiltered positions across {} shard(s) in {:.2}s ({:.0}k kept/s)",
+        total_read,
+        total_written,
+        shard_idx + 1,
+        dt,
+        total_written as f64 / dt.max(0.001) / 1000.0
+    );
+}
+
 fn main() {
     assert_eq!(std::mem::size_of::<VShardRecord>(), 136);
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
         eprintln!("Usage:");
         eprintln!("  binpack2vshard --binpack <in.binpack> <out_dir> [max_pos=0] [shard_size=4000000]");
+        eprintln!("  binpack2vshard --mcts-value <in.binpack> <out_dir> [max_pos=0] [shard_size=4000000] [stride=2]");
         eprintln!("  binpack2vshard --epd <in.epd> <out.vshard> [max_pos=0]");
         eprintln!("  binpack2vshard --policy-tsv <in.binpack> <out.tsv> [max_pos=0] [stride=4]");
         std::process::exit(1);
@@ -340,6 +419,12 @@ fn main() {
             let max_pos = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
             let shard_size = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(4_000_000);
             convert_binpack(&args[2], &args[3], max_pos, shard_size);
+        }
+        "--mcts-value" => {
+            let max_pos = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let shard_size = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(4_000_000);
+            let stride = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(2);
+            convert_binpack_mcts_value(&args[2], &args[3], max_pos, shard_size, stride);
         }
         "--epd" => {
             let max_pos = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);

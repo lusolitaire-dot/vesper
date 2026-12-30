@@ -16,6 +16,7 @@
 //!   root move selection + exact MCTS-Solver terminal/mate propagation.
 
 use crate::eval::{self, EvalCore};
+use crate::mcts_value::{self, MctsValFinny, MctsValueNet};
 use crate::movegen::MoveList;
 use crate::nnue::FinnyTable;
 use crate::policy;
@@ -581,8 +582,9 @@ pub struct MctsArena {
     dag_tt: Box<[AtomicU32]>,
     eval_tt: Box<[AtomicU64]>,
     last_root_pos: Option<Position>,
-    /// Persistent per-helper NNUE Finny caches (allocated once, never per-move!).
-    helper_finnys: Vec<(FinnyTable, ScreluFinny)>,
+    /// Persistent main-thread & per-helper Finny caches (allocated once, never per-move!).
+    main_val_finny: MctsValFinny,
+    helper_finnys: Vec<(FinnyTable, ScreluFinny, MctsValFinny)>,
 }
 
 impl MctsArena {
@@ -617,6 +619,7 @@ impl MctsArena {
             dag_tt: dtt.into_boxed_slice(),
             eval_tt: ett.into_boxed_slice(),
             last_root_pos: None,
+            main_val_finny: MctsValFinny::new(),
             helper_finnys: Vec::new(),
         }
     }
@@ -635,9 +638,11 @@ impl MctsArena {
             s.store(0, Ordering::Relaxed);
         }
         self.last_root_pos = None;
-        for (hf, hsf) in self.helper_finnys.iter_mut() {
+        self.main_val_finny.clear();
+        for (hf, hsf, hvf) in self.helper_finnys.iter_mut() {
             hf.clear();
             hsf.clear();
+            hvf.clear();
         }
     }
 
@@ -1130,12 +1135,29 @@ fn eval_leaf(
     arena: &MctsArena,
     pos: &mut Position,
     in_check: bool,
-    use_qsearch: bool,
+    cfg: &MctsConfig,
     net: Option<&EvalCore>,
+    val_net: Option<&MctsValueNet>,
     finny: &mut FinnyTable,
     screlu_finny: &mut ScreluFinny,
+    val_finny: &mut MctsValFinny,
 ) -> (f32, u8) {
-    if use_qsearch {
+    if let Some(vnet) = val_net {
+        // Dedicated MCTS-native WDL value network (trained on unfiltered tactical + quiet positions!).
+        if pos.halfmove <= 20 {
+            if let Some(ev) = arena.eval_tt_probe(pos.zobrist) {
+                return (ev, TERM_NONE);
+            }
+            let draw_val = 0.50 - 0.03 * ((cfg.dynamism.clamp(0, 100) as f32) * 0.01);
+            let ev = vnet.evaluate_q(pos, val_finny, draw_val);
+            arena.eval_tt_store(pos.zobrist, ev);
+            return (ev, TERM_NONE);
+        } else {
+            let draw_val = 0.50 - 0.03 * ((cfg.dynamism.clamp(0, 100) as f32) * 0.01);
+            return (vnet.evaluate_q(pos, val_finny, draw_val), TERM_NONE);
+        }
+    }
+    if cfg.use_qsearch {
         if pos.halfmove <= 20 && !in_check {
             if let Some(ev) = arena.eval_tt_probe(pos.zobrist) {
                 return (ev, TERM_NONE);
@@ -1669,9 +1691,11 @@ fn shared_dag_worker(
     root_ic: bool,
     cfg: MctsConfig,
     net: Option<&EvalCore>,
+    val_net: Option<&MctsValueNet>,
     ext_pol: Option<&ExtPolicyPair>,
     finny: &mut FinnyTable,
     screlu_finny: &mut ScreluFinny,
+    val_finny: &mut MctsValFinny,
     smp_stop: &AtomicBool,
     shared_rollouts: &AtomicU64,
     multi_thread: bool,
@@ -1934,7 +1958,17 @@ fn shared_dag_worker(
                 if let Some(t) = check_terminal {
                     t
                 } else {
-                    eval_leaf(arena, pos, cur_ic, cfg.use_qsearch, net, finny, screlu_finny)
+                    eval_leaf(
+                        arena,
+                        pos,
+                        cur_ic,
+                        &cfg,
+                        net,
+                        val_net,
+                        finny,
+                        screlu_finny,
+                        val_finny,
+                    )
                 }
             };
 
@@ -2071,6 +2105,7 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
     let threads = searcher.threads.clamp(1, 64);
 
     let net = eval::snapshot();
+    let val_net = mcts_value::snapshot();
     let ext_pol = ext_policy_snapshot();
     let (soft, hard, time_managed) = compute_time_budget(pos, limits, overhead);
 
@@ -2089,6 +2124,7 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
         .mcts_arena
         .get_or_insert_with(|| MctsArena::new(cfg.hash_mb));
 
+    let mut main_val_finny = std::mem::take(&mut arena.main_val_finny);
     let root_ic = pos.in_check(pos.stm);
     let root_idx = 0usize;
     let reused = limits.searchmoves.is_empty() && arena.try_reuse_subtree(pos.zobrist);
@@ -2100,10 +2136,12 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
             arena,
             pos,
             root_ic,
-            cfg.use_qsearch,
+            &cfg,
             net.as_ref(),
+            val_net.as_deref(),
             &mut searcher.finny,
             &mut searcher.screlu_finny,
+            &mut main_val_finny,
         );
         arena.nodes[root_idx].init(pos.zobrist, rv, TERM_NONE, 1);
         arena.node_len.store(1, Ordering::Relaxed);
@@ -2118,6 +2156,7 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
             &cfg,
             ext_pol.as_deref(),
         ) {
+            arena.main_val_finny = main_val_finny;
             if tt == TERM_WIN && arena.nodes[root_idx].num_edges.load(Ordering::Relaxed) >= 1 {
                 let mate_mv = arena.edges
                     [arena.nodes[root_idx].first_edge.load(Ordering::Relaxed) as usize]
@@ -2137,6 +2176,7 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
     arena.last_root_pos = Some(pos.clone());
 
     if time_managed && arena.nodes[root_idx].num_edges.load(Ordering::Relaxed) == 1 {
+        arena.main_val_finny = main_val_finny;
         let only_mv = arena.edges[arena.nodes[root_idx].first_edge.load(Ordering::Relaxed) as usize].get_move();
         let cp = winprob_to_cp(root_v);
         print_mcts_info(pos, 1, 1, root_v, TERM_NONE, 1, start.elapsed(), &[only_mv]);
@@ -2151,15 +2191,17 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
     let shared_rollouts = AtomicU64::new(0);
 
     let (total_rollouts, total_depth, max_depth) = if threads <= 1 {
-        shared_dag_worker(
+        let res = shared_dag_worker(
             arena,
             pos,
             root_ic,
             cfg,
             net.as_ref(),
+            val_net.as_deref(),
             ext_pol.as_deref(),
             &mut searcher.finny,
             &mut searcher.screlu_finny,
+            &mut main_val_finny,
             &smp_stop,
             &shared_rollouts,
             false,
@@ -2169,12 +2211,14 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
             hard,
             time_managed,
             node_limit,
-        )
+        );
+        arena.main_val_finny = main_val_finny;
+        res
     } else {
         // Ensure persistent per-helper Finny caches exist (allocated ONCE, never per-move!).
         let mut helper_finnys = std::mem::take(&mut arena.helper_finnys);
         while helper_finnys.len() < threads - 1 {
-            helper_finnys.push((FinnyTable::new(), ScreluFinny::new()));
+            helper_finnys.push((FinnyTable::new(), ScreluFinny::new(), MctsValFinny::new()));
         }
         helper_finnys.truncate(threads - 1);
 
@@ -2182,11 +2226,12 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
         let smp_stop_ref = &smp_stop;
         let shared_rollouts_ref = &shared_rollouts;
         let net_ref = net.as_ref();
+        let vnet_ref = val_net.as_deref();
         let pol_ref = ext_pol.as_deref();
 
         let (m_res, h_res) = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(helper_finnys.len());
-            for (i, (h_finny, h_sfinny)) in helper_finnys.iter_mut().enumerate() {
+            for (i, (h_finny, h_sfinny, h_vfinny)) in helper_finnys.iter_mut().enumerate() {
                 let tid = i + 1;
                 let mut h_pos = pos.clone();
                 let mut h_cfg = cfg;
@@ -2213,9 +2258,11 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
                                 root_ic,
                                 h_cfg,
                                 net_ref,
+                                vnet_ref,
                                 pol_ref,
                                 h_finny,
                                 h_sfinny,
+                                h_vfinny,
                                 smp_stop_ref,
                                 shared_rollouts_ref,
                                 true,
@@ -2237,9 +2284,11 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
                 root_ic,
                 cfg,
                 net_ref,
+                vnet_ref,
                 pol_ref,
                 &mut searcher.finny,
                 &mut searcher.screlu_finny,
+                &mut main_val_finny,
                 smp_stop_ref,
                 shared_rollouts_ref,
                 true,
@@ -2258,6 +2307,7 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
             (mr, hrs)
         });
 
+        arena.main_val_finny = main_val_finny;
         arena.helper_finnys = helper_finnys;
         let mut tot_r = m_res.0;
         let mut tot_d = m_res.1;
