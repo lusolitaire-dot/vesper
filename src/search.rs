@@ -405,6 +405,9 @@ impl MovePicker {
             let pc = pos.board[from];
             let mut tb = 0i32;
             let mut sc = 1_000_000;
+            if ply < 4 {
+                sc += (searcher.low_ply_hist[ply][(from << 6) | to] as i32) / 5;
+            }
             if pc != EMPTY {
                 let pt = piece_type(pc);
                 qh += (pawn_slice[pt][to] as i32) / 2;
@@ -934,6 +937,8 @@ pub struct Searcher {
     cont6_hist: Box<[[[[i16; 64]; 6]; 64]; 6]>,
     /// Pawn history: [pawn_key & 511][piece][to].
     pawn_hist: Box<[[[i16; 64]; 6]; 512]>,
+    /// Low-ply history (plies 0..4): [ply][(from << 6) | to] for near-root quiet ordering.
+    low_ply_hist: Box<[[i16; 4096]; 4]>,
     /// Correction history (1/256 cp grain): [stm][hash] -> eval bias (side-to-move POV).
     pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
     /// Split per-colour non-pawn correction history: [stm][piece_colour][hash].
@@ -1018,6 +1023,7 @@ impl Searcher {
             cont4_hist: Box::new([[[[0; 64]; 6]; 64]; 6]),
             cont6_hist: Box::new([[[[0; 64]; 6]; 64]; 6]),
             pawn_hist: Box::new([[[0; 64]; 6]; 512]),
+            low_ply_hist: Box::new([[0; 4096]; 4]),
             pawn_corr: Box::new([[0; CORR_SIZE]; 2]),
             nonpawn_corr: Box::new([[[0; CORR_SIZE]; 2]; 2]),
             minor_corr: Box::new([[0; CORR_SIZE]; 2]),
@@ -1088,6 +1094,7 @@ impl Searcher {
             cont4_hist: Box::new([[[[0; 64]; 6]; 64]; 6]),
             cont6_hist: Box::new([[[[0; 64]; 6]; 64]; 6]),
             pawn_hist: Box::new([[[0; 64]; 6]; 512]),
+            low_ply_hist: Box::new([[0; 4096]; 4]),
             pawn_corr: Box::new([[0; CORR_SIZE]; 2]),
             nonpawn_corr: Box::new([[[0; CORR_SIZE]; 2]; 2]),
             minor_corr: Box::new([[0; CORR_SIZE]; 2]),
@@ -1160,6 +1167,7 @@ impl Searcher {
         self.cont4_hist = Box::new([[[[0; 64]; 6]; 64]; 6]);
         self.cont6_hist = Box::new([[[[0; 64]; 6]; 64]; 6]);
         self.pawn_hist = Box::new([[[0; 64]; 6]; 512]);
+        self.low_ply_hist = Box::new([[0; 4096]; 4]);
         self.pawn_corr = Box::new([[0; CORR_SIZE]; 2]);
         self.nonpawn_corr = Box::new([[[0; CORR_SIZE]; 2]; 2]);
         self.minor_corr = Box::new([[0; CORR_SIZE]; 2]);
@@ -1208,6 +1216,12 @@ impl Searcher {
                     *v /= 2;
                 }
             }
+        }
+        for i in 0..4096 {
+            self.low_ply_hist[0][i] = self.low_ply_hist[2][i] / 2;
+            self.low_ply_hist[1][i] = self.low_ply_hist[3][i] / 2;
+            self.low_ply_hist[2][i] = 0;
+            self.low_ply_hist[3][i] = 0;
         }
     }
 
@@ -1522,6 +1536,10 @@ impl Searcher {
         };
         let bidx = hist_idx(c, best_move.from() as usize, best_move.to() as usize, all_threats);
         update_history_entry(&mut self.history[bidx], bonus);
+        if ply < 4 {
+            let lidx = ((best_move.from() as usize) << 6) | (best_move.to() as usize);
+            update_history_entry(&mut self.low_ply_hist[ply][lidx], bonus);
+        }
         // Continuation histories: reward this move following earlier moves
         // (plies 1/2/3/4/6), plus pawn history for the best move.
         let bp = pos.board[best_move.from() as usize];
@@ -1565,6 +1583,10 @@ impl Searcher {
             if qm != best_move {
                 let qidx = hist_idx(c, qm.from() as usize, qm.to() as usize, all_threats);
                 update_history_entry(&mut self.history[qidx], -malus);
+                if ply < 4 {
+                    let lidx = ((qm.from() as usize) << 6) | (qm.to() as usize);
+                    update_history_entry(&mut self.low_ply_hist[ply][lidx], -malus);
+                }
                 let qp = pos.board[qm.from() as usize];
                 if qp != EMPTY {
                     let qpt = piece_type(qp);
@@ -2391,7 +2413,7 @@ impl Searcher {
         // Note: materialize NNUE at internal non-check nodes even on TT hits so
         // `nnue_stack[ply]` stays warm for all child moves (1-ply 2-row delta
         // instead of forcing 15+ children to replay multi-ply chains).
-        let (tt_store_eval, _raw_eval, corrected_eval) = if in_check {
+        let (tt_store_eval, raw_damped, corrected_eval) = if in_check {
             (EVAL_NONE as i32, EVAL_NONE as i32, INF)
         } else {
             let pure_raw = eval::evaluate_with_finny(
@@ -2409,6 +2431,11 @@ impl Searcher {
                 damped = damped * pos.endgame_scale_factor(damped) / 64;
             }
             (pure_raw, damped, self.adjust_eval(pos, ply, damped))
+        };
+        let corrplexity = if in_check {
+            0
+        } else {
+            (corrected_eval - raw_damped).abs()
         };
         let mut static_eval = corrected_eval;
         if !in_check && self.params.tt_eval != 0 {
@@ -2502,10 +2529,12 @@ impl Searcher {
             }
         }
 
-        // Reverse futility pruning (static null move pruning)
+        // Reverse futility pruning (static null move pruning): widen margin
+        // ONLY in sharp/volatile (`corrplexity > 20`) or `tt_pv` positions.
         let p = self.params;
         if !pv_node && !in_check && depth <= 7 && beta.abs() < TB_WIN_IN_MAX {
-            let margin = p.rfp_mult * depth - p.rfp_improving * (improving as i32);
+            let sharp_rfp = ((corrplexity - 20).max(0) * 3) / 4 + 35 * (tt_pv as i32);
+            let margin = p.rfp_mult * depth - p.rfp_improving * (improving as i32) + sharp_rfp;
             if static_eval - margin >= beta {
                 return if p.rfp_avg != 0 {
                     (static_eval + beta) / 2
@@ -2786,6 +2815,11 @@ impl Searcher {
                     }
                     if self.cutoff_cnt[ply + 1] > 3 {
                         r += 1024;
+                    }
+                    // Pure sharp-position expansion: lighten LMR only when NNUE
+                    // strongly disagrees with search (`corrplexity > 20`).
+                    if corrplexity > 20 {
+                        r -= ((corrplexity - 20) * 10).min(1536);
                     }
                     r = r.clamp(0, (new_depth - self.params.lmr_floor).max(0) * 1024);
                 }
