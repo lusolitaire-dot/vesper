@@ -986,9 +986,9 @@ pub struct Searcher {
     last_game_score: i32,
     last_game_stm: Option<Color>,
     /// Last completed iteration result (used for Lazy SMP best-thread voting).
-    best_move: Move,
-    best_score: i32,
-    best_pv: Vec<Move>,
+    pub(crate) best_move: Move,
+    pub(crate) best_score: i32,
+    pub(crate) best_pv: Vec<Move>,
     /// Singular extensions already used on the current line, per ply.
     ext_used: [i32; MAX_PLY],
     /// Count of beta cutoffs seen at each ply (Stockfish `cutoffCnt`).
@@ -998,12 +998,15 @@ pub struct Searcher {
     prev_score: i32,
     finished_depth: i32,
     net: Option<eval::EvalCore>,
-    finny: crate::nnue::FinnyTable,
-    screlu_finny: crate::screlu::ScreluFinny,
+    pub(crate) finny: crate::nnue::FinnyTable,
+    pub(crate) screlu_finny: crate::screlu::ScreluFinny,
     /// Precomputed `[depth][moves]` LMR reduction table (1024ths of a ply).
     lmr_table: Box<[[i32; 64]; 64]>,
     /// Consult the distilled policy prior for quiet ordering at deep nodes.
     policy_active: bool,
+    pub use_mcts: bool,
+    pub mcts_cfg: crate::mcts::MctsConfig,
+    pub(crate) mcts_arena: Option<crate::mcts::MctsArena>,
 }
 
 impl Searcher {
@@ -1070,6 +1073,9 @@ impl Searcher {
             screlu_finny: crate::screlu::ScreluFinny::new(),
             lmr_table: Box::new([[0; 64]; 64]),
             policy_active: false,
+            use_mcts: false,
+            mcts_cfg: crate::mcts::MctsConfig::default(),
+            mcts_arena: None,
         }
     }
 
@@ -1141,15 +1147,25 @@ impl Searcher {
             screlu_finny: crate::screlu::ScreluFinny::new(),
             lmr_table: Box::new([[0; 64]; 64]),
             policy_active: false,
+            use_mcts: false,
+            mcts_cfg: crate::mcts::MctsConfig::default(),
+            mcts_arena: None,
         }
     }
 
     pub fn resize(&mut self, mb: usize) {
         self.tt = Arc::new(TT::new(mb));
+        self.mcts_cfg.hash_mb = mb;
+        if let Some(arena) = self.mcts_arena.as_mut() {
+            arena.resize(mb);
+        }
     }
 
     pub fn new_game(&mut self) {
         self.tt.clear_with_threads(self.threads);
+        if let Some(arena) = self.mcts_arena.as_mut() {
+            arena.clear();
+        }
         self.reset_tables();
         // Persistent SMP helpers keep their own learned tables; reset them
         // too or they leak across games (the UCI layer only sees `self`).
@@ -3187,6 +3203,9 @@ impl Searcher {
 
     pub fn search(&mut self, pos: &mut Position, limits: Limits) -> (Move, i32) {
         set_high_qos();
+        if self.use_mcts {
+            return crate::mcts::search_mcts(self, pos, &limits);
+        }
         STOP_REQUESTED.store(false, Ordering::Relaxed);
         self.reset(&limits, pos);
 

@@ -3,6 +3,7 @@ pub mod book;
 pub mod chromatique;
 pub mod eval;
 pub mod magics;
+pub mod mcts;
 pub mod movegen;
 pub mod nnue;
 pub mod patricia;
