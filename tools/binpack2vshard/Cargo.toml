@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 sfbinpack = "0.6.5"
+tempest = { path = "../.." }
 
 [profile.release]
 opt-level = 3

@@ -498,6 +498,33 @@ class AlnitakPolicyHalf(nn.Module):
         logits = (ctx_from[pos_idx] * from_acc).sum(dim=-1) + (ctx_to[pos_idx] * to_acc).sum(dim=-1)
         return logits
 
+    def forward_padded(
+        self,
+        feats_dense: torch.Tensor,  # [B, 768] float32
+        from_slots: torch.Tensor,   # [B, M_max] int64
+        to_slots: torch.Tensor,     # [B, M_max] int64
+        n_moves: torch.Tensor,      # [B] int64
+    ) -> torch.Tensor:
+        """Zero-Python-loop vectorized forward for memmap `.pshard` batches -> [B, M_max] logits."""
+        B, M_max = from_slots.shape
+        ctx = feats_dense @ self.ctx_w + self.ctx_b
+        if self.is_eg:
+            ctx = eg_piecewise_tanh(ctx)
+        else:
+            ctx = torch.clamp(ctx, -1.0, 1.0)
+        ctx_to = ctx[:, :EXT_POL_ATTN].unsqueeze(1)    # [B, 1, 16]
+        ctx_from = ctx[:, EXT_POL_ATTN:].unsqueeze(1)  # [B, 1, 16]
+
+        all_acc = (feats_dense @ self.sub_w).view(B, NUM_SLOTS, EXT_POL_ATTN) + self.sub_b
+        b_idx = torch.arange(B, device=feats_dense.device).unsqueeze(1)  # [B, 1]
+        from_acc = F.relu(all_acc[b_idx, from_slots])  # [B, M_max, 16]
+        to_acc = F.relu(all_acc[b_idx, to_slots])      # [B, M_max, 16]
+        logits = (ctx_from * from_acc).sum(dim=-1) + (ctx_to * to_acc).sum(dim=-1)  # [B, M_max]
+
+        col_idx = torch.arange(M_max, device=feats_dense.device).unsqueeze(0)  # [1, M_max]
+        mask = col_idx >= n_moves.unsqueeze(1)
+        return logits.masked_fill(mask, -1e9)
+
     @torch.no_grad()
     def clamp_quantizable_(self) -> None:
         """Keep weights safely within i16 range at QA=256 (max |w| <= 120.0)."""
@@ -835,9 +862,165 @@ def select_device(req: str) -> torch.device:
     return torch.device("cpu")
 
 
+PSHARD_MAX_MOVES = 96
+PSHARD_DTYPE = np.dtype(
+    [
+        ("feats", "<u2", (32,)),
+        ("from_slots", "<u2", (PSHARD_MAX_MOVES,)),
+        ("to_slots", "<u2", (PSHARD_MAX_MOVES,)),
+        ("n_feats", "u1"),
+        ("n_moves", "u1"),
+        ("target_idx", "u1"),
+        ("dyn_u8", "u1"),
+        ("pad", "<u4"),
+    ]
+)
+assert PSHARD_DTYPE.itemsize == 456
+
+
+def train_half_pshards(
+    name: str,
+    is_eg: bool,
+    pshard_path: Path,
+    out_path: Path,
+    args: argparse.Namespace,
+    device: torch.device,
+    init_path: Optional[Path] = None,
+) -> AlnitakPolicyHalf:
+    """Stream memory-mapped 456-byte Rust `.pshard` files at full MPS speed (0s parse, low RAM)."""
+    model = AlnitakPolicyHalf(is_eg=is_eg).to(device)
+    if init_path is not None and init_path.exists():
+        model.load_bin(init_path)
+        print(f"[{name}] Initialized weights from {init_path}", flush=True)
+
+    mm = np.memmap(pshard_path, dtype=PSHARD_DTYPE, mode="r")
+    n_total = len(mm)
+    val_n = min(16384, max(256, n_total // 20))
+    val_arr = np.array(mm[-val_n:])
+    train_view = mm[: n_total - val_n]
+    n_train = len(train_view)
+    if args.max_samples > 0:
+        n_train = min(n_train, args.max_samples)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    steps_per_ep = max(1, math.ceil(n_train / args.batch_size))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, steps_per_ep * args.epochs), eta_min=args.lr * 0.03
+    )
+
+    print(
+        f"[{name}] Streaming .pshard on {device} | train={n_train:,} val={len(val_arr):,} "
+        f"| epochs={args.epochs} bs={args.batch_size} lr={args.lr} dyn={args.dynamism_weight}",
+        flush=True,
+    )
+
+    rng = np.random.default_rng(args.seed + (1 if is_eg else 0))
+    best_val = float("inf")
+    t_start = time.time()
+
+    def batch_to_tensors(arr: np.ndarray):
+        B = len(arr)
+        nm = arr["n_moves"]
+        m_max = int(nm.max())
+        # Build dense [B, 768] directly via vectorized scatter (768 = pad column dropped)
+        fd = np.zeros((B, EXT_POL_IN + 1), dtype=np.float32)
+        rows = np.arange(B)[:, None]
+        fd[rows, arr["feats"]] = 1.0
+        feats_d = torch.from_numpy(np.ascontiguousarray(fd[:, :EXT_POL_IN])).to(device)
+        f_slots = torch.from_numpy(arr["from_slots"][:, :m_max].astype(np.int64)).to(device)
+        t_slots = torch.from_numpy(arr["to_slots"][:, :m_max].astype(np.int64)).to(device)
+        n_mov = torch.from_numpy(nm.astype(np.int64)).to(device)
+        tgt = torch.from_numpy(arr["target_idx"].astype(np.int64)).to(device)
+        wts = torch.from_numpy(
+            (1.0 + args.dynamism_weight * (arr["dyn_u8"].astype(np.float32) * 0.01))
+        ).to(device)
+        return feats_d, f_slots, t_slots, n_mov, tgt, wts
+
+    chunk_sz = 131_072
+    for ep in range(1, args.epochs + 1):
+        model.train()
+        t_ep = time.time()
+        tr_ce_sum = tr_t1_sum = tr_t3_sum = 0.0
+        tr_seen = 0
+
+        chunk_starts = list(range(0, n_train, chunk_sz))
+        rng.shuffle(chunk_starts)
+        for c0 in chunk_starts:
+            c1 = min(n_train, c0 + chunk_sz)
+            chunk = np.array(train_view[c0:c1])
+            chunk = chunk[rng.permutation(len(chunk))]
+            for b0 in range(0, len(chunk), args.batch_size):
+                sub = chunk[b0 : b0 + args.batch_size]
+                feats_d, f_slots, t_slots, n_mov, tgt, wts = batch_to_tensors(sub)
+
+                opt.zero_grad(set_to_none=True)
+                logits = model.forward_padded(feats_d, f_slots, t_slots, n_mov)
+                per_pos_ce = F.cross_entropy(logits, tgt, reduction="none")
+                loss = (per_pos_ce * wts).sum() / wts.sum().clamp_min(1e-6)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt.step()
+                sched.step()
+                model.clamp_quantizable_()
+
+                with torch.no_grad():
+                    bs = len(sub)
+                    tr_ce_sum += per_pos_ce.mean().item() * bs
+                    tr_t1_sum += (logits.argmax(dim=-1) == tgt).float().mean().item() * bs
+                    k3 = min(3, logits.shape[1])
+                    top3 = logits.topk(k3, dim=-1).indices
+                    tr_t3_sum += (top3 == tgt.unsqueeze(-1)).any(dim=-1).float().mean().item() * bs
+                    tr_seen += bs
+
+        model.eval()
+        v_ce_sum = v_t1_sum = v_t3_sum = 0.0
+        v_n = 0
+        with torch.no_grad():
+            for b0 in range(0, len(val_arr), args.batch_size):
+                sub = val_arr[b0 : b0 + args.batch_size]
+                feats_d, f_slots, t_slots, n_mov, tgt, _ = batch_to_tensors(sub)
+                logits = model.forward_padded(feats_d, f_slots, t_slots, n_mov)
+                ce = F.cross_entropy(logits, tgt).item()
+                t1 = (logits.argmax(dim=-1) == tgt).float().mean().item()
+                k3 = min(3, logits.shape[1])
+                t3 = (logits.topk(k3, dim=-1).indices == tgt.unsqueeze(-1)).any(dim=-1).float().mean().item()
+                bs = len(sub)
+                v_ce_sum += ce * bs
+                v_t1_sum += t1 * bs
+                v_t3_sum += t3 * bs
+                v_n += bs
+
+        val_ce = v_ce_sum / max(1, v_n)
+        val_t1 = v_t1_sum / max(1, v_n)
+        val_t3 = v_t3_sum / max(1, v_n)
+        dt = time.time() - t_ep
+        pos_s = tr_seen / max(dt, 1e-3)
+        saved = ""
+        if val_ce <= best_val:
+            best_val = val_ce
+            model.export_bin(out_path)
+            saved = " [saved]"
+
+        print(
+            f"[{name}] ep {ep:2d}/{args.epochs} | tr_ce={tr_ce_sum/max(1,tr_seen):.4f} "
+            f"tr_top1={tr_t1_sum/max(1,tr_seen)*100:.1f}% tr_top3={tr_t3_sum/max(1,tr_seen)*100:.1f}% | "
+            f"val_ce={val_ce:.4f} val_top1={val_t1*100:.1f}% val_top3={val_t3*100:.1f}% | "
+            f"{pos_s:,.0f} pos/s ({dt:.1f}s){saved}",
+            flush=True,
+        )
+
+    print(
+        f"[{name}] Done in {time.time() - t_start:.1f}s -> {out_path} "
+        f"({out_path.stat().st_size:,} bytes, best_val_ce={best_val:.4f})",
+        flush=True,
+    )
+    return model
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train Alnitak MG & EG NEON neural policy nets")
-    ap.add_argument("--data", nargs="+", required=True, help="JSONL (soft or hard) and/or TSV (fen\\tuci) files")
+    ap.add_argument("--data", nargs="*", default=[], help="JSONL (soft or hard) and/or TSV (fen\\tuci) files")
+    ap.add_argument("--pshard-dir", default="", help="Dir containing Rust-extracted mg_policy.pshard & eg_policy.pshard")
     ap.add_argument("--out", required=True, help="Output directory for mg-policy.bin & eg-policy.bin")
     ap.add_argument("--init-from", default="", help="Optional dir with existing {mg,eg}-policy.bin to fine-tune")
     ap.add_argument("--phase", choices=["both", "mg", "eg"], default="both")
@@ -852,10 +1035,13 @@ def main() -> None:
         help="Upweight sharp tactical/checking/sacrificial target positions (0.0 = neutral)",
     )
     ap.add_argument("--target-temp", type=float, default=1.0, help="Soft target temperature (<1 sharpens)")
-    ap.add_argument("--max-samples", type=int, default=0, help="Cap total loaded positions (0 = all)")
+    ap.add_argument("--max-samples", type=int, default=0, help="Cap total loaded positions per phase (0 = all)")
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--seed", type=int, default=20261230)
     args = ap.parse_args()
+
+    if not args.data and not args.pshard_dir:
+        ap.error("Provide either --pshard-dir (fast binary Stage-1) or --data (JSONL/TSV Stage-2)")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -865,6 +1051,30 @@ def main() -> None:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     init_dir = Path(args.init_from) if args.init_from else None
+
+    if args.pshard_dir:
+        pdir = Path(args.pshard_dir)
+        if args.phase in ("both", "mg"):
+            train_half_pshards(
+                "MG",
+                is_eg=False,
+                pshard_path=pdir / "mg_policy.pshard",
+                out_path=out_dir / "mg-policy.bin",
+                args=args,
+                device=device,
+                init_path=(init_dir / "mg-policy.bin") if init_dir else None,
+            )
+        if args.phase in ("both", "eg"):
+            train_half_pshards(
+                "EG",
+                is_eg=True,
+                pshard_path=pdir / "eg_policy.pshard",
+                out_path=out_dir / "eg-policy.bin",
+                args=args,
+                device=device,
+                init_path=(init_dir / "eg-policy.bin") if init_dir else None,
+            )
+        return
 
     mg_samples, eg_samples = load_samples(
         args.data,
