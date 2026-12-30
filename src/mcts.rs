@@ -1,15 +1,19 @@
-//! Experimental CPU PUCT-MCTS search backend for Vesper (Monty/Princhess-style).
+//! Alnitak — Vesper's CPU PUCT-MCTS search backend (Monty/Princhess-style).
 //!
-//! Architecture:
-//! - Contiguous arena (`Vec<MctsNode>` + `Vec<MctsEdge>`) — zero per-node heap
-//!   allocations, 24 B/node + 16 B/edge (8 edges per 128 B Apple Silicon cache line).
-//! - Value head: Vesper's incremental `v6-1024` / SCReLU / SF15 NNUE (via `Finny`
-//!   + incremental `make_move`/`unmake_move` along the descent path), with optional
-//!   lightweight capture-only `mcts_qsearch` at leaves to avoid horizon hanging pieces.
-//! - Policy prior: Vesper's Lc0-distilled sparse policy head (`crate::policy::Ctx`)
-//!   with softmax temperature and a small tactical check boost.
+//! Architecture (v0.4 — Lock-Free Shared-DAG Virtual-Loss SMP):
+//! - Fixed pre-allocated atomic node & edge slabs (`Box<[AtomicNode]>`,
+//!   `Box<[AtomicEdge]>`) with atomic bump allocators and zero locks/mutexes.
+//!   All `Threads` search **one shared cycle-free DAG** simultaneously using
+//!   virtual loss (`vloss`) during descent so threads spread cleanly across
+//!   branches and search deeper together.
+//! - Value head: Vesper's incremental `v6-1024` / SCReLU / SF15 NNUE with
+//!   persistent per-thread Finny caches and a lock-free `AtomicU64` eval cache.
+//! - Policy prior: NEON SIMD 16-wide factorized neural policy loader
+//!   (`MctsPolicyDir`, runtime-loaded) with fallback to Vesper's Lc0-distilled
+//!   sparse policy head (`crate::policy::Ctx`), plus `MctsDynamism` style tilt.
 //! - Selection: Lc0 logarithmic PUCT + Monty Gini-impurity dynamic exploration +
-//!   visited-policy-scaled FPU + exact MCTS-Solver terminal/mate propagation.
+//!   visited-policy FPU + cross-transposition shared DAG `Q` + KataGo/Monty LCB
+//!   root move selection + exact MCTS-Solver terminal/mate propagation.
 
 use crate::eval::{self, EvalCore};
 use crate::movegen::MoveList;
@@ -19,13 +23,12 @@ use crate::position::Position;
 use crate::screlu::ScreluFinny;
 use crate::search::{Limits, Searcher, INF, MATE, MATE_IN_MAX, PONDERING, SHOW_WDL, STOP_REQUESTED};
 use crate::types::*;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-// ------------------------------------------------------------------ optional external trial policy net
-// Strictly runtime-loaded (via `setoption name MctsPolicyDir value <dir>`) for
-// benchmarking neural policy ceiling before training Vesper's own policy head.
+// ------------------------------------------------------------------ NEON 16-wide factorized policy net
+// Runtime-loaded via `setoption name MctsPolicyDir value <dir>`.
 // Architecture: 768 -> 32 ctx + 11 x (64 x 768 -> 16) factorized square subnets.
 
 const EXT_POL_IN: usize = 768;
@@ -37,8 +40,6 @@ const EXT_POL_CTX_ELEMS: usize = (EXT_POL_IN + 1) * EXT_POL_CTX;
 const EXT_POL_TOTAL_BYTES: usize = (EXT_POL_CTX_ELEMS + 11 * EXT_POL_SUBNET_ELEMS) * 2;
 
 struct ExtPolicyHalf {
-    /// Raw i16 buffer matching Princhess's `#[repr(C)]` layout exactly:
-    /// [ctx.weights (768*32), ctx.bias (32), 11 * (weights[64][768][16], bias[64][16])]
     data: Box<[i16]>,
     is_eg: bool,
 }
@@ -211,7 +212,6 @@ impl ExtPolicyHalf {
             }
         }
 
-        // Cache from-square dot products (multiple moves often share the same from_sq!).
         let mut from_cache_val = [0.0f32; 64];
         let mut from_cache_hit = [false; 64];
         let inv_qaa = 1.0f32 / ((EXT_POL_QA * EXT_POL_QA) as f32);
@@ -228,8 +228,8 @@ impl ExtPolicyHalf {
                 (flip_to & !7) | file
             } else if m.is_promo() {
                 match m.promo_pt() {
-                    KNIGHT => flip_to & 7,        // rank 1 (0)
-                    BISHOP | ROOK => 8 | (flip_to & 7), // rank 2 (1)
+                    KNIGHT => flip_to & 7,
+                    BISHOP | ROOK => 8 | (flip_to & 7),
                     _ => flip_to,
                 }
             } else {
@@ -266,7 +266,6 @@ pub struct ExtPolicyPair {
 
 impl ExtPolicyPair {
     fn eval_moves(&self, pos: &Position, moves: &[Move], out: &mut [f32]) {
-        // Princhess is_endgame: total non-pawn, non-king pieces <= 6.
         let majors = (pos.occ[2]
             & !(pos.bb[piece_index(Color::White, PAWN) as usize]
                 | pos.bb[piece_index(Color::Black, PAWN) as usize]
@@ -299,59 +298,142 @@ fn ext_policy_snapshot() -> Option<Arc<ExtPolicyPair>> {
     EXT_POLICY.read().ok().and_then(|g| g.clone())
 }
 
+// ------------------------------------------------------------------ Lock-free Shared-DAG slabs
+
 const TERM_NONE: u8 = 0;
 const TERM_DRAW: u8 = 1;
-const TERM_WIN: u8 = 2; // side-to-move at THIS node has a proven win
+const TERM_WIN: u8 = 2;  // side-to-move at THIS node has a proven win
 const TERM_LOSS: u8 = 3; // side-to-move at THIS node is proven lost
 
-const FLAG_EXPANDED: u8 = 1;
-const FLAG_SCOUTED: u8 = 2;
+const STATE_UNEXPANDED: u8 = 0;
+const STATE_EXPANDING: u8 = 1;
+const STATE_EXPANDED: u8 = 2;
+
+const Q_SCALE: f64 = 1_000_000.0;
 const EVAL_SCALE_CP: f32 = 320.0;
 const MAX_TREE_PLY: usize = 128;
 
-#[derive(Clone, Copy)]
+const DAG_TT_BITS: usize = 20; // 1,048,576 slots (~4 MB)
+const DAG_TT_SIZE: usize = 1 << DAG_TT_BITS;
+const DAG_TT_MASK: usize = DAG_TT_SIZE - 1;
+
+const EVAL_TT_BITS: usize = 19; // 524,288 slots (~4 MB)
+const EVAL_TT_SIZE: usize = 1 << EVAL_TT_BITS;
+const EVAL_TT_MASK: usize = EVAL_TT_SIZE - 1;
+
 #[repr(C)]
-struct MctsEdge {
-    mv: Move,
-    policy: u16, // fixed-point prior in [1, 65535]
-    child: u32,  // index into `nodes`, 0 = unexpanded
-    visits: u32, // N(s, a)
-    q_mean: f32, // mean value in [0, 1] from PARENT's side-to-move POV
+struct AtomicEdge {
+    mv: AtomicU16,
+    policy: AtomicU16, // [1..65535]
+    child: AtomicU32,  // 0 = unlinked
+    visits: AtomicU32,
+    vloss: AtomicU32,  // in-flight threads descending this edge
+    q_sum: AtomicU64,  // sum of outcomes in [0..Q_SCALE] from PARENT's stm POV
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct MctsNode {
-    zobrist: u64,   // 8B: position hash for cycle-free DAG transpositions
-    first_edge: u32,
-    num_edges: u16,
-    terminal: u8,
-    flags: u8,
-    visits: u32,
-    q_mean: f32, // mean value in [0, 1] from THIS node's side-to-move POV
-    gini: f32,   // sum(p_i^2) in (0, 1] for Monty-style dynamic cpuct
-    eval_v: f32, // initial leaf value in [0, 1]
-}
-
-impl MctsNode {
-    #[inline]
-    fn new(zobrist: u64, eval_v: f32, terminal: u8) -> Self {
-        MctsNode {
-            zobrist,
-            first_edge: 0,
-            num_edges: 0,
-            terminal,
-            flags: 0,
-            visits: 0,
-            q_mean: eval_v,
-            gini: 0.25,
-            eval_v,
+impl AtomicEdge {
+    fn zeroed() -> Self {
+        AtomicEdge {
+            mv: AtomicU16::new(0),
+            policy: AtomicU16::new(1),
+            child: AtomicU32::new(0),
+            visits: AtomicU32::new(0),
+            vloss: AtomicU32::new(0),
+            q_sum: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    fn is_expanded(&self) -> bool {
-        (self.flags & FLAG_EXPANDED) != 0
+    fn init(&self, mv: Move, policy: u16) {
+        self.mv.store(mv.0, Ordering::Relaxed);
+        self.policy.store(policy, Ordering::Relaxed);
+        self.child.store(0, Ordering::Relaxed);
+        self.visits.store(0, Ordering::Relaxed);
+        self.vloss.store(0, Ordering::Relaxed);
+        self.q_sum.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn get_move(&self) -> Move {
+        Move(self.mv.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn q_mean(&self, vis: u32) -> f32 {
+        if vis == 0 {
+            0.5
+        } else {
+            let qs = self.q_sum.load(Ordering::Relaxed) as f64;
+            (qs / ((vis as f64) * Q_SCALE)) as f32
+        }
+    }
+}
+
+#[repr(C)]
+struct AtomicNode {
+    zobrist: AtomicU64,
+    q_sum: AtomicU64,      // fixed-point sum from THIS node's stm POV
+    first_edge: AtomicU32,
+    visits: AtomicU32,
+    eval_v_bits: AtomicU32,
+    gini_bits: AtomicU32,
+    num_edges: AtomicU16,
+    terminal: AtomicU8,
+    state: AtomicU8,       // 0=unexpanded, 1=expanding, 2=expanded
+}
+
+impl AtomicNode {
+    fn zeroed() -> Self {
+        AtomicNode {
+            zobrist: AtomicU64::new(0),
+            q_sum: AtomicU64::new(0),
+            first_edge: AtomicU32::new(0),
+            visits: AtomicU32::new(0),
+            eval_v_bits: AtomicU32::new(0.5f32.to_bits()),
+            gini_bits: AtomicU32::new(0.25f32.to_bits()),
+            num_edges: AtomicU16::new(0),
+            terminal: AtomicU8::new(TERM_NONE),
+            state: AtomicU8::new(STATE_UNEXPANDED),
+        }
+    }
+
+    #[inline]
+    fn init(&self, zobrist: u64, eval_v: f32, terminal: u8, init_visits: u32) {
+        self.zobrist.store(zobrist, Ordering::Relaxed);
+        let q0 = if init_visits > 0 {
+            ((eval_v as f64) * Q_SCALE * (init_visits as f64)).round() as u64
+        } else {
+            0
+        };
+        self.q_sum.store(q0, Ordering::Relaxed);
+        self.first_edge.store(0, Ordering::Relaxed);
+        self.visits.store(init_visits, Ordering::Relaxed);
+        self.eval_v_bits.store(eval_v.to_bits(), Ordering::Relaxed);
+        self.gini_bits.store(0.25f32.to_bits(), Ordering::Relaxed);
+        self.num_edges.store(0, Ordering::Relaxed);
+        self.terminal.store(terminal, Ordering::Relaxed);
+        self.state.store(STATE_UNEXPANDED, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn eval_v(&self) -> f32 {
+        f32::from_bits(self.eval_v_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn gini(&self) -> f32 {
+        f32::from_bits(self.gini_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn q_mean(&self) -> f32 {
+        let v = self.visits.load(Ordering::Relaxed);
+        if v == 0 {
+            self.eval_v()
+        } else {
+            let qs = self.q_sum.load(Ordering::Relaxed) as f64;
+            (qs / ((v as f64) * Q_SCALE)) as f32
+        }
     }
 }
 
@@ -366,7 +448,7 @@ pub struct MctsConfig {
     pub root_fpu_reduction: f32,
     pub policy_temp: f32,
     pub root_policy_temp: f32,
-    pub dynamism: i32, // 0..100 policy-only dynamic/aggressive style bias
+    pub dynamism: i32,
     pub hash_mb: usize,
 }
 
@@ -388,94 +470,53 @@ impl Default for MctsConfig {
     }
 }
 
-const EVAL_TT_BITS: usize = 18; // 262,144 entries (~4 MB)
-const EVAL_TT_SIZE: usize = 1 << EVAL_TT_BITS;
-const EVAL_TT_MASK: usize = EVAL_TT_SIZE - 1;
-
-const DAG_TT_BITS: usize = 19; // 524,288 slots (~2 MB) mapping zobrist -> node_idx + 1
-const DAG_TT_SIZE: usize = 1 << DAG_TT_BITS;
-const DAG_TT_MASK: usize = DAG_TT_SIZE - 1;
-
-const SHARED_TT_BITS: usize = 19; // 524,288 atomic u64 slots (~4 MB) shared across MCTS threads
-const SHARED_TT_SIZE: usize = 1 << SHARED_TT_BITS;
-const SHARED_TT_MASK: usize = SHARED_TT_SIZE - 1;
-
-struct SharedEvalTT {
-    slots: Box<[AtomicU64]>,
-}
-
-impl SharedEvalTT {
-    fn new() -> Self {
-        let mut v = Vec::with_capacity(SHARED_TT_SIZE);
-        for _ in 0..SHARED_TT_SIZE {
-            v.push(AtomicU64::new(0));
-        }
-        SharedEvalTT {
-            slots: v.into_boxed_slice(),
-        }
-    }
-
-    fn clear(&self) {
-        for s in self.slots.iter() {
-            s.store(0, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn probe(&self, key: u64) -> Option<f32> {
-        let val = self.slots[(key as usize) & SHARED_TT_MASK].load(Ordering::Relaxed);
-        if val != 0 && (val >> 16) == (key >> 16) {
-            Some(((val & 0xFFFF) as f32) * (1.0 / 65535.0))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn store(&self, key: u64, v: f32) {
-        let u = (v * 65535.0).round().clamp(1.0, 65535.0) as u64;
-        let packed = (key & !0xFFFF) | u;
-        self.slots[(key as usize) & SHARED_TT_MASK].store(packed, Ordering::Relaxed);
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct EvalTTEntry {
-    key: u64,
-    eval_v: f32,
-    _pad: u32,
-}
-
+/// Fixed-capacity lock-free shared DAG arena. Allocated once per `Hash` resize
+/// and never moved during search, enabling zero-lock virtual-loss multi-threading.
 pub struct MctsArena {
-    nodes: Vec<MctsNode>,
-    edges: Vec<MctsEdge>,
-    eval_tt: Vec<EvalTTEntry>,
-    dag_tt: Vec<u32>,
+    nodes: Box<[AtomicNode]>,
+    edges: Box<[AtomicEdge]>,
+    node_len: AtomicUsize,
+    edge_len: AtomicUsize,
+    dag_tt: Box<[AtomicU32]>,
+    eval_tt: Box<[AtomicU64]>,
     last_root_pos: Option<Position>,
-    max_nodes: usize,
-    max_edges: usize,
-    /// Multi-threaded Alnitak persistent helpers `(arena, finny, screlu_finny)` + shared lock-free eval TT.
-    helper_workers: Vec<(MctsArena, FinnyTable, ScreluFinny)>,
-    shared_eval_tt: Option<Arc<SharedEvalTT>>,
+    /// Persistent per-helper NNUE Finny caches (allocated once, never per-move!).
+    helper_finnys: Vec<(FinnyTable, ScreluFinny)>,
 }
 
 impl MctsArena {
     pub fn new(hash_mb: usize) -> Self {
         let bytes = hash_mb.max(16) * 1024 * 1024;
-        // Budget 32B/node + ~10 edges avg * 16B/edge ≈ 192B/node so edges don't saturate early.
-        let max_nodes = (bytes / 192).clamp(32_768, 16_000_000);
-        let max_edges = ((bytes - max_nodes * 32) / 16).clamp(262_144, 64_000_000);
+        // Budget 40B/node + ~10 edges avg * 24B/edge ≈ 280B/node.
+        let max_nodes = (bytes / 280).clamp(32_768, 8_000_000);
+        let max_edges = ((bytes.saturating_sub(max_nodes * 40)) / 24).clamp(262_144, 64_000_000);
+
+        let mut nv = Vec::with_capacity(max_nodes);
+        for _ in 0..max_nodes {
+            nv.push(AtomicNode::zeroed());
+        }
+        let mut ev = Vec::with_capacity(max_edges);
+        for _ in 0..max_edges {
+            ev.push(AtomicEdge::zeroed());
+        }
+        let mut dtt = Vec::with_capacity(DAG_TT_SIZE);
+        for _ in 0..DAG_TT_SIZE {
+            dtt.push(AtomicU32::new(0));
+        }
+        let mut ett = Vec::with_capacity(EVAL_TT_SIZE);
+        for _ in 0..EVAL_TT_SIZE {
+            ett.push(AtomicU64::new(0));
+        }
+
         MctsArena {
-            nodes: Vec::with_capacity(max_nodes.min(262_144)),
-            edges: Vec::with_capacity(max_edges.min(1_048_576)),
-            eval_tt: vec![EvalTTEntry::default(); EVAL_TT_SIZE],
-            dag_tt: vec![0u32; DAG_TT_SIZE],
+            nodes: nv.into_boxed_slice(),
+            edges: ev.into_boxed_slice(),
+            node_len: AtomicUsize::new(0),
+            edge_len: AtomicUsize::new(0),
+            dag_tt: dtt.into_boxed_slice(),
+            eval_tt: ett.into_boxed_slice(),
             last_root_pos: None,
-            max_nodes,
-            max_edges,
-            helper_workers: Vec::new(),
-            shared_eval_tt: None,
+            helper_finnys: Vec::new(),
         }
     }
 
@@ -484,34 +525,42 @@ impl MctsArena {
     }
 
     pub fn clear(&mut self) {
-        self.nodes.clear();
-        self.edges.clear();
-        self.eval_tt.fill(EvalTTEntry::default());
-        self.dag_tt.fill(0);
+        self.node_len.store(0, Ordering::Relaxed);
+        self.edge_len.store(0, Ordering::Relaxed);
+        for s in self.dag_tt.iter() {
+            s.store(0, Ordering::Relaxed);
+        }
+        for s in self.eval_tt.iter() {
+            s.store(0, Ordering::Relaxed);
+        }
         self.last_root_pos = None;
-        for (h, hf, hsf) in self.helper_workers.iter_mut() {
-            h.clear();
+        for (hf, hsf) in self.helper_finnys.iter_mut() {
             hf.clear();
             hsf.clear();
-        }
-        if let Some(ref stt) = self.shared_eval_tt {
-            stt.clear();
         }
     }
 
     #[inline]
-    fn dag_insert(&mut self, key: u64, node_idx: usize) {
+    fn has_capacity(&self, extra_edges: usize) -> bool {
+        self.node_len.load(Ordering::Relaxed) + 16 < self.nodes.len()
+            && self.edge_len.load(Ordering::Relaxed) + extra_edges + 256 < self.edges.len()
+    }
+
+    #[inline]
+    fn dag_insert(&self, key: u64, node_idx: usize) {
         let slot = (key as usize) & DAG_TT_MASK;
-        self.dag_tt[slot] = (node_idx + 1) as u32;
+        self.dag_tt[slot].store((node_idx + 1) as u32, Ordering::Release);
     }
 
     #[inline]
     fn dag_probe(&self, key: u64) -> Option<usize> {
         let slot = (key as usize) & DAG_TT_MASK;
-        let v = self.dag_tt[slot];
+        let v = self.dag_tt[slot].load(Ordering::Acquire);
         if v != 0 {
             let idx = (v - 1) as usize;
-            if idx < self.nodes.len() && self.nodes[idx].zobrist == key {
+            if idx < self.node_len.load(Ordering::Acquire)
+                && self.nodes[idx].zobrist.load(Ordering::Relaxed) == key
+            {
                 return Some(idx);
             }
         }
@@ -519,16 +568,29 @@ impl MctsArena {
     }
 
     #[inline]
-    fn has_capacity(&self, extra_edges: usize) -> bool {
-        self.nodes.len() + 2 <= self.max_nodes && self.edges.len() + extra_edges <= self.max_edges
+    fn eval_tt_probe(&self, key: u64) -> Option<f32> {
+        let val = self.eval_tt[(key as usize) & EVAL_TT_MASK].load(Ordering::Relaxed);
+        if val != 0 && (val >> 16) == (key >> 16) {
+            Some(((val & 0xFFFF) as f32) * (1.0 / 65535.0))
+        } else {
+            None
+        }
     }
 
-    /// Attempt to find `target_key` at the previous root (0 plies), any child
-    /// (1 ply), or any grandchild (2 plies = our move + opponent reply), and
-    /// compact only that live subtree into `nodes`/`edges` (preserving all visits
-    /// and backed-up Q values across moves!).
+    #[inline]
+    fn eval_tt_store(&self, key: u64, v: f32) {
+        let u = (v * 65535.0).round().clamp(1.0, 65535.0) as u64;
+        let packed = (key & !0xFFFF) | u;
+        self.eval_tt[(key as usize) & EVAL_TT_MASK].store(packed, Ordering::Relaxed);
+    }
+
+    /// Single-threaded compaction between moves (runs before worker threads spawn).
+    /// Finds `target_key` at 0, 1, or 2 plies from the previous root and compacts
+    /// only the reachable live DAG back into `nodes[0..new_n]` / `edges[0..new_e]`
+    /// with zero slab reallocation.
     fn try_reuse_subtree(&mut self, target_key: u64) -> bool {
-        if self.nodes.is_empty() {
+        let old_n = self.node_len.load(Ordering::Relaxed);
+        if old_n == 0 {
             return false;
         }
         let Some(mut prev) = self.last_root_pos.clone() else {
@@ -538,76 +600,117 @@ impl MctsArena {
         let mut found_idx: Option<usize> = None;
         if prev.zobrist == target_key {
             found_idx = Some(0);
-        } else if self.nodes[0].is_expanded() {
-            let r_start = self.nodes[0].first_edge as usize;
-            let r_end = r_start + self.nodes[0].num_edges as usize;
+        } else if self.nodes[0].state.load(Ordering::Relaxed) == STATE_EXPANDED {
+            let r_start = self.nodes[0].first_edge.load(Ordering::Relaxed) as usize;
+            let r_end = r_start + self.nodes[0].num_edges.load(Ordering::Relaxed) as usize;
             'outer: for ei1 in r_start..r_end {
-                let e1 = self.edges[ei1];
-                if e1.child == 0 {
+                let c1_idx = self.edges[ei1].child.load(Ordering::Relaxed) as usize;
+                if c1_idx == 0 {
                     continue;
                 }
-                prev.make_move(e1.mv);
+                let mv1 = self.edges[ei1].get_move();
+                prev.make_move(mv1);
                 if prev.zobrist == target_key {
-                    found_idx = Some(e1.child as usize);
-                    prev.unmake_move(e1.mv);
+                    found_idx = Some(c1_idx);
+                    prev.unmake_move(mv1);
                     break 'outer;
                 }
-                let c1 = self.nodes[e1.child as usize];
-                if c1.is_expanded() && c1.visits >= 4 {
-                    let c_start = c1.first_edge as usize;
-                    let c_end = c_start + c1.num_edges as usize;
+                if self.nodes[c1_idx].state.load(Ordering::Relaxed) == STATE_EXPANDED
+                    && self.nodes[c1_idx].visits.load(Ordering::Relaxed) >= 4
+                {
+                    let c_start = self.nodes[c1_idx].first_edge.load(Ordering::Relaxed) as usize;
+                    let c_end = c_start + self.nodes[c1_idx].num_edges.load(Ordering::Relaxed) as usize;
                     for ei2 in c_start..c_end {
-                        let e2 = self.edges[ei2];
-                        if e2.child == 0 || e2.visits == 0 {
+                        let c2_idx = self.edges[ei2].child.load(Ordering::Relaxed) as usize;
+                        if c2_idx == 0 || self.edges[ei2].visits.load(Ordering::Relaxed) == 0 {
                             continue;
                         }
-                        prev.make_move(e2.mv);
+                        let mv2 = self.edges[ei2].get_move();
+                        prev.make_move(mv2);
                         if prev.zobrist == target_key {
-                            found_idx = Some(e2.child as usize);
-                            prev.unmake_move(e2.mv);
-                            prev.unmake_move(e1.mv);
+                            found_idx = Some(c2_idx);
+                            prev.unmake_move(mv2);
+                            prev.unmake_move(mv1);
                             break 'outer;
                         }
-                        prev.unmake_move(e2.mv);
+                        prev.unmake_move(mv2);
                     }
                 }
-                prev.unmake_move(e1.mv);
+                prev.unmake_move(mv1);
             }
         }
 
         let Some(sub_root) = found_idx else {
-            self.nodes.clear();
-            self.edges.clear();
-            self.dag_tt.fill(0);
+            self.reset_dag();
             return false;
         };
 
         if sub_root == 0 {
-            // Exact same root position — keep entire DAG intact.
             return true;
         }
-        if self.nodes[sub_root].visits < 8 || !self.nodes[sub_root].is_expanded() {
-            self.nodes.clear();
-            self.edges.clear();
-            self.dag_tt.fill(0);
+        if self.nodes[sub_root].visits.load(Ordering::Relaxed) < 8
+            || self.nodes[sub_root].state.load(Ordering::Relaxed) != STATE_EXPANDED
+        {
+            self.reset_dag();
             return false;
         }
 
-        // Compact live DAG reachable from `sub_root` in strict O(V + E) time
-        // using `remap[]` so shared transposition nodes are never duplicated!
-        let old_len = self.nodes.len();
-        let est_nodes = (self.nodes[sub_root].visits as usize).min(old_len);
-        let mut new_nodes: Vec<MctsNode> = Vec::with_capacity(est_nodes.max(256));
-        let mut new_edges: Vec<MctsEdge> = Vec::with_capacity((est_nodes * 3).min(self.edges.len()).max(1024));
-        let mut queue: Vec<(usize, usize)> = Vec::with_capacity(est_nodes.max(256));
-        let mut remap: Vec<u32> = vec![u32::MAX; old_len];
-
-        let mut root_copy = self.nodes[sub_root];
-        if root_copy.terminal == TERM_DRAW {
-            root_copy.terminal = TERM_NONE;
+        #[derive(Clone, Copy)]
+        struct SnapNode {
+            zobrist: u64,
+            q_sum: u64,
+            first_edge: u32,
+            visits: u32,
+            eval_v_bits: u32,
+            gini_bits: u32,
+            num_edges: u16,
+            terminal: u8,
+            state: u8,
         }
-        root_copy.first_edge = 0;
-        new_nodes.push(root_copy);
+        #[derive(Clone, Copy)]
+        struct SnapEdge {
+            mv: u16,
+            policy: u16,
+            child: u32,
+            visits: u32,
+            q_sum: u64,
+        }
+
+        let snap_node = |n: &AtomicNode| -> SnapNode {
+            let mut term = n.terminal.load(Ordering::Relaxed);
+            let ne = n.num_edges.load(Ordering::Relaxed);
+            if term == TERM_DRAW && ne > 0 {
+                term = TERM_NONE;
+            }
+            SnapNode {
+                zobrist: n.zobrist.load(Ordering::Relaxed),
+                q_sum: n.q_sum.load(Ordering::Relaxed),
+                first_edge: n.first_edge.load(Ordering::Relaxed),
+                visits: n.visits.load(Ordering::Relaxed),
+                eval_v_bits: n.eval_v_bits.load(Ordering::Relaxed),
+                gini_bits: n.gini_bits.load(Ordering::Relaxed),
+                num_edges: ne,
+                terminal: term,
+                state: if n.state.load(Ordering::Relaxed) == STATE_EXPANDED {
+                    STATE_EXPANDED
+                } else {
+                    STATE_UNEXPANDED
+                },
+            }
+        };
+
+        let est = (self.nodes[sub_root].visits.load(Ordering::Relaxed) as usize).min(old_n);
+        let mut new_nodes: Vec<SnapNode> = Vec::with_capacity(est.max(256));
+        let mut new_edges: Vec<SnapEdge> = Vec::with_capacity((est * 4).max(1024));
+        let mut queue: Vec<(usize, usize)> = Vec::with_capacity(est.max(256));
+        let mut remap: Vec<u32> = vec![u32::MAX; old_n];
+
+        let mut root_s = snap_node(&self.nodes[sub_root]);
+        if root_s.terminal == TERM_DRAW {
+            root_s.terminal = TERM_NONE;
+        }
+        root_s.first_edge = 0;
+        new_nodes.push(root_s);
         remap[sub_root] = 0;
         queue.push((sub_root, 0));
 
@@ -615,56 +718,98 @@ impl MctsArena {
         while qh < queue.len() {
             let (old_idx, new_idx) = queue[qh];
             qh += 1;
-            let old_node = self.nodes[old_idx];
-            if !old_node.is_expanded() || old_node.num_edges == 0 {
+            let on = &self.nodes[old_idx];
+            let st = on.state.load(Ordering::Relaxed);
+            let ne = on.num_edges.load(Ordering::Relaxed);
+            if st != STATE_EXPANDED || ne == 0 {
                 new_nodes[new_idx].first_edge = 0;
                 new_nodes[new_idx].num_edges = 0;
                 continue;
             }
-            let old_start = old_node.first_edge as usize;
-            let old_end = old_start + old_node.num_edges as usize;
-            let new_first = new_edges.len() as u32;
-            new_nodes[new_idx].first_edge = new_first;
-            new_nodes[new_idx].num_edges = old_node.num_edges;
+            let old_start = on.first_edge.load(Ordering::Relaxed) as usize;
+            let old_end = old_start + ne as usize;
+            if new_edges.len() + ne as usize >= self.edges.len() {
+                new_nodes[new_idx].first_edge = 0;
+                new_nodes[new_idx].num_edges = 0;
+                new_nodes[new_idx].state = STATE_UNEXPANDED;
+                continue;
+            }
+            new_nodes[new_idx].first_edge = new_edges.len() as u32;
+            new_nodes[new_idx].num_edges = ne;
 
             for ei in old_start..old_end {
-                let mut e = self.edges[ei];
-                if e.child != 0 {
-                    let old_child = e.child as usize;
-                    let mapped = remap[old_child];
-                    if mapped != u32::MAX {
-                        e.child = mapped;
-                    } else {
-                        let mut child_copy = self.nodes[old_child];
-                        // Clear path-dependent draws on reused subtrees so repetitions
-                        // relative to the new root are always re-checked accurately.
-                        if child_copy.terminal == TERM_DRAW && child_copy.num_edges > 0 {
-                            child_copy.terminal = TERM_NONE;
-                        }
-                        let new_child_idx = new_nodes.len();
-                        new_nodes.push(child_copy);
-                        remap[old_child] = new_child_idx as u32;
-                        e.child = new_child_idx as u32;
-                        queue.push((old_child, new_child_idx));
+                let oe = &self.edges[ei];
+                let old_c = oe.child.load(Ordering::Relaxed) as usize;
+                let mut new_c = 0u32;
+                if old_c != 0 && old_c < old_n {
+                    let m = remap[old_c];
+                    if m != u32::MAX {
+                        new_c = m;
+                    } else if new_nodes.len() + 1 < self.nodes.len() {
+                        let cs = snap_node(&self.nodes[old_c]);
+                        let nci = new_nodes.len();
+                        new_nodes.push(cs);
+                        remap[old_c] = nci as u32;
+                        new_c = nci as u32;
+                        queue.push((old_c, nci));
                     }
                 }
-                new_edges.push(e);
+                new_edges.push(SnapEdge {
+                    mv: oe.mv.load(Ordering::Relaxed),
+                    policy: oe.policy.load(Ordering::Relaxed),
+                    child: new_c,
+                    visits: oe.visits.load(Ordering::Relaxed),
+                    q_sum: oe.q_sum.load(Ordering::Relaxed),
+                });
             }
         }
 
-        self.nodes = new_nodes;
-        self.edges = new_edges;
-        // Rebuild DAG lookup table for the compacted live graph.
-        self.dag_tt.fill(0);
-        for i in 0..self.nodes.len() {
-            let n = self.nodes[i];
-            if n.terminal != TERM_DRAW && n.zobrist != 0 {
-                self.dag_insert(n.zobrist, i);
+        // Write compacted snapshots back into the fixed atomic slabs.
+        for (i, sn) in new_nodes.iter().enumerate() {
+            let dst = &self.nodes[i];
+            dst.zobrist.store(sn.zobrist, Ordering::Relaxed);
+            dst.q_sum.store(sn.q_sum, Ordering::Relaxed);
+            dst.first_edge.store(sn.first_edge, Ordering::Relaxed);
+            dst.visits.store(sn.visits, Ordering::Relaxed);
+            dst.eval_v_bits.store(sn.eval_v_bits, Ordering::Relaxed);
+            dst.gini_bits.store(sn.gini_bits, Ordering::Relaxed);
+            dst.num_edges.store(sn.num_edges, Ordering::Relaxed);
+            dst.terminal.store(sn.terminal, Ordering::Relaxed);
+            dst.state.store(sn.state, Ordering::Relaxed);
+        }
+        for (i, se) in new_edges.iter().enumerate() {
+            let dst = &self.edges[i];
+            dst.mv.store(se.mv, Ordering::Relaxed);
+            dst.policy.store(se.policy, Ordering::Relaxed);
+            dst.child.store(se.child, Ordering::Relaxed);
+            dst.visits.store(se.visits, Ordering::Relaxed);
+            dst.vloss.store(0, Ordering::Relaxed);
+            dst.q_sum.store(se.q_sum, Ordering::Relaxed);
+        }
+        self.node_len.store(new_nodes.len(), Ordering::Relaxed);
+        self.edge_len.store(new_edges.len(), Ordering::Relaxed);
+
+        for s in self.dag_tt.iter() {
+            s.store(0, Ordering::Relaxed);
+        }
+        for (i, sn) in new_nodes.iter().enumerate() {
+            if sn.terminal != TERM_DRAW && sn.zobrist != 0 {
+                self.dag_insert(sn.zobrist, i);
             }
         }
         true
     }
+
+    fn reset_dag(&self) {
+        self.node_len.store(0, Ordering::Relaxed);
+        self.edge_len.store(0, Ordering::Relaxed);
+        for s in self.dag_tt.iter() {
+            s.store(0, Ordering::Relaxed);
+        }
+    }
 }
+
+// ------------------------------------------------------------------ Leaf evaluation
 
 #[inline]
 fn cp_to_winprob(cp: i32) -> f32 {
@@ -702,36 +847,20 @@ fn eval_static_cp(
 
 #[inline]
 fn eval_static_cached(
-    arena: &mut MctsArena,
+    arena: &MctsArena,
     pos: &mut Position,
     net: Option<&EvalCore>,
     finny: &mut FinnyTable,
     screlu_finny: &mut ScreluFinny,
-    shared_tt: Option<&SharedEvalTT>,
 ) -> f32 {
     if pos.halfmove <= 20 {
         let key = pos.zobrist;
-        if let Some(stt) = shared_tt {
-            if let Some(ev) = stt.probe(key) {
-                return ev;
-            }
-            let cp = eval_static_cp(pos, net, finny, screlu_finny);
-            let ev = cp_to_winprob(cp);
-            stt.store(key, ev);
+        if let Some(ev) = arena.eval_tt_probe(key) {
             return ev;
-        }
-        let slot = (key as usize) & EVAL_TT_MASK;
-        let entry = arena.eval_tt[slot];
-        if entry.key == key {
-            return entry.eval_v;
         }
         let cp = eval_static_cp(pos, net, finny, screlu_finny);
         let ev = cp_to_winprob(cp);
-        arena.eval_tt[slot] = EvalTTEntry {
-            key,
-            eval_v: ev,
-            _pad: 0,
-        };
+        arena.eval_tt_store(key, ev);
         ev
     } else {
         let cp = eval_static_cp(pos, net, finny, screlu_finny);
@@ -739,136 +868,6 @@ fn eval_static_cached(
     }
 }
 
-/// NNUE Tactical Scout: cheaply peeks 1 ply ahead across unvisited/low-visit
-/// moves using Vesper's incremental `v6-1024` NNUE (~180 ns/move).
-/// - Instantly catches checkmate-in-1 (sets `TERM_WIN` on the node & winning edge).
-/// - Detects sudden eval spikes (`my_v - base_v > 0.06`) in low-policy moves and
-///   boosts their PUCT policy prior so tactical refutations and sacrifices are
-///   explored immediately instead of waiting tens of thousands of rollouts.
-/// - Populates `eval_tt` as a free side-effect so PUCT pays zero duplicate eval cost.
-/// Returns `Some(winning_edge_idx)` if a mate-in-1 was proven.
-fn scout_node(
-    arena: &mut MctsArena,
-    node_idx: usize,
-    pos: &mut Position,
-    net: Option<&EvalCore>,
-    finny: &mut FinnyTable,
-    screlu_finny: &mut ScreluFinny,
-) -> Option<usize> {
-    let node = arena.nodes[node_idx];
-    if !node.is_expanded() || node.num_edges == 0 || (node.flags & FLAG_SCOUTED) != 0 {
-        return None;
-    }
-    arena.nodes[node_idx].flags |= FLAG_SCOUTED;
-
-    let start = node.first_edge as usize;
-    let end = start + node.num_edges as usize;
-    let base_v = node.q_mean;
-
-    let us_occ = pos.occ[pos.stm.idx()];
-    let dc_cands = pos.blockers_for_king(pos.stm.flip()) & us_occ;
-    let csq = pos.check_squares();
-
-    let n_edges = (end - start).min(256);
-    let mut old_p = [0.0f32; 256];
-    let mut my_vs = [0.0f32; 256];
-    let mut max_v = f32::NEG_INFINITY;
-    for i in 0..n_edges {
-        old_p[i] = (arena.edges[start + i].policy as f32) * (1.0 / 65535.0);
-        my_vs[i] = (base_v - 0.12).max(0.01);
-    }
-
-    for i in 0..n_edges {
-        let ei = start + i;
-        let e = arena.edges[ei];
-        let gives_chk = pos.gives_check_fast(e.mv, &csq, dc_cands);
-        let is_cap = e.mv.is_ep() || e.mv.is_promo() || pos.board[e.mv.to() as usize] != EMPTY;
-        let see_ok = !is_cap || pos.see_ge(e.mv, 0);
-        if !see_ok && !gives_chk {
-            if my_vs[i] > max_v {
-                max_v = my_vs[i];
-            }
-            continue;
-        }
-        pos.make_move(e.mv);
-
-        // Instant checkmate-in-1 check when the move gives check!
-        if gives_chk {
-            let opp_occ = pos.occ[pos.stm.idx()];
-            let opp_pinned = pos.blockers_for_king(pos.stm) & opp_occ;
-            let mut ml = MoveList::new();
-            pos.generate_evasions(&mut ml);
-            let mut any_legal = false;
-            for j in 0..ml.len {
-                if pos.is_legal_fast(ml.get(j), opp_pinned, true) {
-                    any_legal = true;
-                    break;
-                }
-            }
-            if !any_legal {
-                pos.unmake_move(e.mv);
-                arena.nodes[node_idx].terminal = TERM_WIN;
-                arena.nodes[node_idx].q_mean = 1.0;
-                arena.edges[ei].q_mean = 1.0;
-                arena.edges[ei].policy = 65535;
-                arena.edges[ei].visits = arena.edges[ei].visits.max(1);
-                if arena.edges[ei].child == 0 && arena.has_capacity(0) {
-                    let cidx = arena.nodes.len();
-                    let mut cn = MctsNode::new(0, 0.0, TERM_LOSS);
-                    cn.visits = 1;
-                    arena.nodes.push(cn);
-                    arena.edges[ei].child = cidx as u32;
-                } else if arena.edges[ei].child != 0 {
-                    let cidx = arena.edges[ei].child as usize;
-                    arena.nodes[cidx].terminal = TERM_LOSS;
-                    arena.nodes[cidx].q_mean = 0.0;
-                }
-                return Some(ei);
-            }
-            if !see_ok {
-                pos.unmake_move(e.mv);
-                if my_vs[i] > max_v {
-                    max_v = my_vs[i];
-                }
-                continue;
-            }
-        }
-
-        let child_v = eval_static_cached(arena, pos, net, finny, screlu_finny, None);
-        pos.unmake_move(e.mv);
-
-        let mv_val = 1.0 - child_v;
-        my_vs[i] = mv_val;
-        if mv_val > max_v {
-            max_v = mv_val;
-        }
-    }
-
-    // Blend 60% Lc0-distilled linear policy + 40% 1-ply v6-1024 NNUE value softmax!
-    // Surfaces sudden tactical spikes & suppresses obvious 1-ply blunders at <3% NPS cost.
-    let inv_temp = 1.0 / 0.08f32;
-    let mut sum_exp = 0.0f32;
-    let mut val_p = [0.0f32; 256];
-    for i in 0..n_edges {
-        let ex = ((my_vs[i] - max_v) * inv_temp).exp();
-        val_p[i] = ex;
-        sum_exp += ex;
-    }
-    if sum_exp > 0.0 {
-        let inv_s = 1.0 / sum_exp;
-        let mut gini = 0.0f32;
-        for i in 0..n_edges {
-            let p = (0.60 * old_p[i] + 0.40 * (val_p[i] * inv_s)).clamp(1e-5, 1.0);
-            gini += p * p;
-            arena.edges[start + i].policy = (p * 65535.0).round().clamp(1.0, 65535.0) as u16;
-        }
-        arena.nodes[node_idx].gini = gini;
-    }
-    None
-}
-
-/// Fast, bounded capture-only qsearch for MCTS leaf evaluation so static NNUE
-/// doesn't mis-evaluate hanging pieces right after a capture or sacrifice.
 fn mcts_qsearch(
     pos: &mut Position,
     mut alpha: i32,
@@ -882,7 +881,6 @@ fn mcts_qsearch(
     if qs_ply >= 6 {
         return eval_static_cp(pos, net, finny, screlu_finny);
     }
-
     let stand_pat = if in_check {
         -INF
     } else {
@@ -911,7 +909,6 @@ fn mcts_qsearch(
     let dc_cands = pos.blockers_for_king(pos.stm.flip()) & us_occ;
     let csq = pos.check_squares();
 
-    // Order captures by MVV-LVA (small inline array, zero heap alloc).
     let n = ml.len.min(128);
     let mut scores = [0i32; 128];
     for i in 0..n {
@@ -989,6 +986,7 @@ fn mcts_qsearch(
 }
 
 fn eval_leaf(
+    arena: &MctsArena,
     pos: &mut Position,
     in_check: bool,
     use_qsearch: bool,
@@ -1006,16 +1004,16 @@ fn eval_leaf(
         }
         (cp_to_winprob(cp), TERM_NONE)
     } else {
-        let cp = eval_static_cp(pos, net, finny, screlu_finny);
-        (cp_to_winprob(cp), TERM_NONE)
+        (eval_static_cached(arena, pos, net, finny, screlu_finny), TERM_NONE)
     }
 }
 
-/// Expand `node_idx`: generate legal moves, compute softmax policy priors from
-/// Vesper's Lc0-distilled sparse policy head, and detect checkmate/stalemate.
-/// Returns `(leaf_v, terminal)` if terminal, or `None` if expanded cleanly.
-fn expand_node(
-    arena: &mut MctsArena,
+// ------------------------------------------------------------------ Lock-free node expansion
+
+/// Atomically claim and expand `node_idx` via CAS (`STATE_UNEXPANDED -> STATE_EXPANDING -> STATE_EXPANDED`).
+/// Returns `Some((leaf_v, terminal))` if this node is terminal, or if another thread is currently expanding it.
+fn try_expand_node(
+    arena: &MctsArena,
     node_idx: usize,
     pos: &mut Position,
     in_check: bool,
@@ -1024,6 +1022,22 @@ fn expand_node(
     cfg: &MctsConfig,
     ext_pol: Option<&ExtPolicyPair>,
 ) -> Option<(f32, u8)> {
+    let node = &arena.nodes[node_idx];
+    if node
+        .state
+        .compare_exchange(
+            STATE_UNEXPANDED,
+            STATE_EXPANDING,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        // Either already expanded (caller checks) or another thread is mid-expansion;
+        // return current leaf value cleanly without spinning.
+        return Some((node.eval_v(), node.terminal.load(Ordering::Relaxed)));
+    }
+
     let us_occ = pos.occ[pos.stm.idx()];
     let pinned = pos.blockers_for_king(pos.stm) & us_occ;
     let dc_cands = pos.blockers_for_king(pos.stm.flip()) & us_occ;
@@ -1050,23 +1064,25 @@ fn expand_node(
     }
 
     if n_legal == 0 {
-        let (v, term) = if in_check {
+        let (v, term): (f32, u8) = if in_check {
             (0.0, TERM_LOSS)
         } else {
             (0.5, TERM_DRAW)
         };
-        let node = &mut arena.nodes[node_idx];
-        node.terminal = term;
-        node.flags |= FLAG_EXPANDED;
-        node.eval_v = v;
+        node.terminal.store(term, Ordering::Relaxed);
+        node.eval_v_bits.store(v.to_bits(), Ordering::Relaxed);
+        node.state.store(STATE_EXPANDED, Ordering::Release);
         return Some((v, term));
     }
 
-    if !arena.has_capacity(n_legal) {
-        return None;
+    // Reserve contiguous edge slice atomically.
+    let first_edge = arena.edge_len.fetch_add(n_legal, Ordering::Relaxed);
+    if first_edge + n_legal > arena.edges.len() {
+        // Out of edge capacity — roll back state to unexpanded and evaluate as leaf.
+        node.state.store(STATE_UNEXPANDED, Ordering::Release);
+        return Some((node.eval_v(), TERM_NONE));
     }
 
-    // Policy priors: external neural policy trial if loaded, else Vesper's Lc0-distilled v6 head.
     let temp = if is_root {
         cfg.root_policy_temp
     } else {
@@ -1074,13 +1090,14 @@ fn expand_node(
     };
     let mut logits = [0.0f32; 256];
     let mut max_logit = f32::NEG_INFINITY;
+    let dyn_scale = (cfg.dynamism.clamp(0, 100) as f32) * 0.01;
+    let opp_ksq = pos.king_sq[pos.stm.flip().idx()];
+    let opp_kf = (opp_ksq & 7) as i32;
+    let opp_kr = (opp_ksq >> 3) as i32;
+
     if let Some(ep) = ext_pol {
         ep.eval_moves(pos, &legal_moves[..n_legal], &mut logits[..n_legal]);
         let inv_t = 1.0 / temp.max(0.1);
-        let dyn_scale = (cfg.dynamism.clamp(0, 100) as f32) * 0.01;
-        let opp_ksq = pos.king_sq[pos.stm.flip().idx()];
-        let opp_kf = (opp_ksq & 7) as i32;
-        let opp_kr = (opp_ksq >> 3) as i32;
         for i in 0..n_legal {
             let mut l = logits[i] * inv_t;
             if dyn_scale > 0.0 {
@@ -1109,7 +1126,7 @@ fn expand_node(
             let m = legal_moves[i];
             let mut l = (pctx.raw_score(pos, m) as f32) * inv_scale;
             if pos.gives_check_fast(m, &csq, dc_cands) {
-                l += 0.35;
+                l += 0.35 + 0.25 * dyn_scale;
             }
             if l > max_logit {
                 max_logit = l;
@@ -1131,47 +1148,52 @@ fn expand_node(
         1.0 / (n_legal as f32)
     };
 
-    let first_edge = arena.edges.len() as u32;
     let mut gini = 0.0f32;
     for i in 0..n_legal {
         let p = probs[i] * inv_sum;
         gini += p * p;
         let p_u16 = (p * 65535.0).round().clamp(1.0, 65535.0) as u16;
-        arena.edges.push(MctsEdge {
-            mv: legal_moves[i],
-            policy: p_u16,
-            child: 0,
-            visits: 0,
-            q_mean: 0.5,
-        });
+        arena.edges[first_edge + i].init(legal_moves[i], p_u16);
     }
 
-    let node = &mut arena.nodes[node_idx];
-    node.first_edge = first_edge;
-    node.num_edges = n_legal as u16;
-    node.gini = gini;
-    node.flags |= FLAG_EXPANDED;
+    node.first_edge.store(first_edge as u32, Ordering::Relaxed);
+    node.num_edges.store(n_legal as u16, Ordering::Relaxed);
+    node.gini_bits.store(gini.to_bits(), Ordering::Relaxed);
+    node.state.store(STATE_EXPANDED, Ordering::Release);
     None
 }
 
-/// Select the best child edge index at `node_idx` using Lc0 PUCT + Monty Gini
-/// scaling + visited-policy FPU + exact MCTS-Solver mate avoidance/selection.
+// ------------------------------------------------------------------ Lock-free PUCT selection + Virtual Loss
+
+#[inline]
+fn edge_q_shared(arena: &MctsArena, e: &AtomicEdge, e_vis: u32) -> f32 {
+    let c = e.child.load(Ordering::Acquire) as usize;
+    if c != 0 {
+        let cn = &arena.nodes[c];
+        let c_vis = cn.visits.load(Ordering::Relaxed);
+        if c_vis > e_vis {
+            return 1.0 - cn.q_mean();
+        }
+    }
+    e.q_mean(e_vis)
+}
+
 #[inline]
 fn select_edge(arena: &MctsArena, node_idx: usize, is_root: bool, cfg: &MctsConfig) -> usize {
-    let node = arena.nodes[node_idx];
-    let start = node.first_edge as usize;
-    let end = start + node.num_edges as usize;
+    let node = &arena.nodes[node_idx];
+    let start = node.first_edge.load(Ordering::Relaxed) as usize;
+    let end = start + node.num_edges.load(Ordering::Relaxed) as usize;
 
     let mut visited_policy = 0.0f32;
-    let mut total_child_visits = 0u32;
+    let mut total_eff_visits = 0u32;
     let mut all_children_win = true;
 
     for ei in start..end {
-        let e = arena.edges[ei];
-        if e.child != 0 {
-            let ct = arena.nodes[e.child as usize].terminal;
+        let e = &arena.edges[ei];
+        let c = e.child.load(Ordering::Acquire) as usize;
+        if c != 0 {
+            let ct = arena.nodes[c].terminal.load(Ordering::Relaxed);
             if ct == TERM_LOSS {
-                // Child is proven lost for opponent -> immediate proven win for us!
                 return ei;
             }
             if ct != TERM_WIN {
@@ -1180,9 +1202,10 @@ fn select_edge(arena: &MctsArena, node_idx: usize, is_root: bool, cfg: &MctsConf
         } else {
             all_children_win = false;
         }
-        if e.visits > 0 {
-            visited_policy += (e.policy as f32) * (1.0 / 65535.0);
-            total_child_visits += e.visits;
+        let n_eff = e.visits.load(Ordering::Relaxed) + e.vloss.load(Ordering::Relaxed);
+        if n_eff > 0 {
+            visited_policy += (e.policy.load(Ordering::Relaxed) as f32) * (1.0 / 65535.0);
+            total_eff_visits += n_eff;
         }
     }
 
@@ -1191,39 +1214,46 @@ fn select_edge(arena: &MctsArena, node_idx: usize, is_root: bool, cfg: &MctsConf
     } else {
         cfg.fpu_reduction
     };
-    let fpu = (node.q_mean - fpu_red * visited_policy.sqrt()).clamp(0.0, 1.0);
+    let fpu = (node.q_mean() - fpu_red * visited_policy.sqrt()).clamp(0.0, 1.0);
 
-    let n_parent = total_child_visits.max(1) as f32;
+    let n_parent = total_eff_visits.max(1) as f32;
     let cpuct_log = 1.0 + cfg.cpuct_factor * ((n_parent + cfg.cpuct_base) / cfg.cpuct_base).ln();
-    let gini_mult = (1.0 - 0.5 * (node.gini - 0.25)).clamp(0.65, 1.50);
+    let gini_mult = (1.0 - 0.5 * (node.gini() - 0.25)).clamp(0.65, 1.50);
     let explore_mult = cfg.cpuct * cpuct_log * gini_mult * n_parent.sqrt();
 
     let mut best_ei = start;
     let mut best_score = f32::NEG_INFINITY;
 
     for ei in start..end {
-        let e = arena.edges[ei];
-        // Skip proven losing moves unless every legal move loses.
-        if !all_children_win && e.child != 0 && arena.nodes[e.child as usize].terminal == TERM_WIN {
+        let e = &arena.edges[ei];
+        let c = e.child.load(Ordering::Acquire) as usize;
+        if !all_children_win && c != 0 && arena.nodes[c].terminal.load(Ordering::Relaxed) == TERM_WIN
+        {
             continue;
         }
-        let q = if e.visits > 0 {
-            if e.child != 0 {
-                let cn = arena.nodes[e.child as usize];
-                if cn.visits > e.visits {
-                    // Shared DAG transposition node: immediately see cross-path Q!
-                    1.0 - cn.q_mean
+        let vis = e.visits.load(Ordering::Relaxed);
+        let vl = e.vloss.load(Ordering::Relaxed);
+        let n_eff = vis + vl;
+        let q = if n_eff > 0 {
+            if vis > 0 {
+                let raw_q = edge_q_shared(arena, e, vis);
+                if vl > 0 {
+                    // Virtual loss: each in-flight thread temporarily acts as a 0.0 outcome
+                    // so concurrent threads spread smoothly onto distinct candidate moves!
+                    raw_q * (vis as f32) / (n_eff as f32)
                 } else {
-                    e.q_mean
+                    raw_q
                 }
             } else {
-                e.q_mean
+                // Edge currently being visited for the very first time by another thread:
+                // penalize slightly below FPU so sibling threads pick another unvisited move.
+                (fpu * 0.5).clamp(0.0, 1.0)
             }
         } else {
             fpu
         };
-        let p = (e.policy as f32) * (1.0 / 65535.0);
-        let u = explore_mult * p / (1.0 + e.visits as f32);
+        let p = (e.policy.load(Ordering::Relaxed) as f32) * (1.0 / 65535.0);
+        let u = explore_mult * p / (1.0 + n_eff as f32);
         let sc = q + u;
         if sc > best_score {
             best_score = sc;
@@ -1233,64 +1263,59 @@ fn select_edge(arena: &MctsArena, node_idx: usize, is_root: bool, cfg: &MctsConf
     best_ei
 }
 
-#[inline]
-fn edge_q_shared(arena: &MctsArena, e: MctsEdge) -> f32 {
-    if e.child != 0 {
-        let cn = arena.nodes[e.child as usize];
-        if cn.visits > e.visits {
-            return 1.0 - cn.q_mean;
-        }
-    }
-    e.q_mean
-}
-
 fn extract_pv(arena: &MctsArena, root_idx: usize, max_len: usize) -> Vec<Move> {
     let mut pv = Vec::with_capacity(max_len);
     let mut cur = root_idx;
     let mut seen = [0usize; 32];
     let mut n_seen = 0usize;
     for _ in 0..max_len {
-        let node = arena.nodes[cur];
-        if !node.is_expanded() || node.num_edges == 0 {
+        let node = &arena.nodes[cur];
+        if node.state.load(Ordering::Acquire) != STATE_EXPANDED {
+            break;
+        }
+        let ne = node.num_edges.load(Ordering::Relaxed) as usize;
+        if ne == 0 {
             break;
         }
         if n_seen < seen.len() {
             seen[n_seen] = cur;
             n_seen += 1;
         }
-        let start = node.first_edge as usize;
-        let end = start + node.num_edges as usize;
+        let start = node.first_edge.load(Ordering::Relaxed) as usize;
+        let end = start + ne;
         let mut best_ei = None;
         let mut best_key = (0u8, 0u32, f32::NEG_INFINITY);
         for ei in start..end {
-            let e = arena.edges[ei];
-            if e.visits == 0 && best_ei.is_some() {
+            let e = &arena.edges[ei];
+            let vis = e.visits.load(Ordering::Relaxed);
+            if vis == 0 && best_ei.is_some() {
                 continue;
             }
-            let win_rank = if e.child != 0 {
-                match arena.nodes[e.child as usize].terminal {
-                    TERM_LOSS => 2, // winning move for stm
-                    TERM_WIN => 0,  // losing move for stm
+            let c = e.child.load(Ordering::Acquire) as usize;
+            let win_rank = if c != 0 {
+                match arena.nodes[c].terminal.load(Ordering::Relaxed) {
+                    TERM_LOSS => 2,
+                    TERM_WIN => 0,
                     _ => 1,
                 }
             } else {
                 1
             };
-            let q = edge_q_shared(arena, e);
-            let key = (win_rank, e.visits, q);
-            if best_ei.is_none() || key.0 > best_key.0 || (key.0 == best_key.0 && (key.1 > best_key.1 || (key.1 == best_key.1 && key.2 > best_key.2))) {
+            let q = edge_q_shared(arena, e, vis);
+            let key = (win_rank, vis, q);
+            if best_ei.is_none()
+                || key.0 > best_key.0
+                || (key.0 == best_key.0 && (key.1 > best_key.1 || (key.1 == best_key.1 && key.2 > best_key.2)))
+            {
                 best_key = key;
                 best_ei = Some(ei);
             }
         }
         let Some(ei) = best_ei else { break };
-        let e = arena.edges[ei];
-        pv.push(e.mv);
-        if e.child == 0 || e.visits == 0 {
-            break;
-        }
-        let next = e.child as usize;
-        if seen[..n_seen].contains(&next) {
+        let e = &arena.edges[ei];
+        pv.push(e.get_move());
+        let next = e.child.load(Ordering::Acquire) as usize;
+        if next == 0 || e.visits.load(Ordering::Relaxed) == 0 || seen[..n_seen].contains(&next) {
             break;
         }
         cur = next;
@@ -1298,18 +1323,17 @@ fn extract_pv(arena: &MctsArena, root_idx: usize, max_len: usize) -> Vec<Move> {
     pv
 }
 
-/// KataGo/Monty-style LCB root move selection:
-/// Proven wins always win; otherwise among moves with `visits >= max_visits / 4`
-/// (and `>= 32`), pick highest Lower Confidence Bound `q - 0.55 / sqrt(visits)`
-/// using up-to-date shared DAG `Q`. Fixes stopping just before a higher-Q move
-/// overtakes a higher-prior move in visit count!
+/// KataGo/Monty-style LCB root move selection over the shared DAG root.
 fn best_root_edges(arena: &MctsArena, root_idx: usize) -> (Option<usize>, Option<usize>) {
-    let node = arena.nodes[root_idx];
-    let start = node.first_edge as usize;
-    let end = start + node.num_edges as usize;
+    let node = &arena.nodes[root_idx];
+    if node.state.load(Ordering::Acquire) != STATE_EXPANDED {
+        return (None, None);
+    }
+    let start = node.first_edge.load(Ordering::Relaxed) as usize;
+    let end = start + node.num_edges.load(Ordering::Relaxed) as usize;
     let mut max_visits = 0u32;
     for ei in start..end {
-        let v = arena.edges[ei].visits;
+        let v = arena.edges[ei].visits.load(Ordering::Relaxed);
         if v > max_visits {
             max_visits = v;
         }
@@ -1318,9 +1342,11 @@ fn best_root_edges(arena: &MctsArena, root_idx: usize) -> (Option<usize>, Option
     let lcb_min_visits = (max_visits / 4).max(32);
 
     let rank_of = |ei: usize| -> (u8, i32, u32) {
-        let e = arena.edges[ei];
-        let win_rank = if e.child != 0 {
-            match arena.nodes[e.child as usize].terminal {
+        let e = &arena.edges[ei];
+        let vis = e.visits.load(Ordering::Relaxed);
+        let c = e.child.load(Ordering::Acquire) as usize;
+        let win_rank = if c != 0 {
+            match arena.nodes[c].terminal.load(Ordering::Relaxed) {
                 TERM_LOSS => 2,
                 TERM_WIN => 0,
                 _ => 1,
@@ -1328,15 +1354,14 @@ fn best_root_edges(arena: &MctsArena, root_idx: usize) -> (Option<usize>, Option
         } else {
             1
         };
-        let q = edge_q_shared(arena, e);
-        if use_lcb && e.visits >= lcb_min_visits {
-            let lcb = q - 0.55 / (e.visits as f32).sqrt();
-            (win_rank, (lcb * 1_000_000.0) as i32, e.visits)
+        let q = edge_q_shared(arena, e, vis);
+        if use_lcb && vis >= lcb_min_visits {
+            let lcb = q - 0.55 / (vis as f32).sqrt();
+            (win_rank, (lcb * 1_000_000.0) as i32, vis)
         } else if use_lcb {
-            // Below LCB visit floor: rank strictly below qualified candidates
-            (win_rank, -1_000_000 + (e.visits as i32), e.visits)
+            (win_rank, -1_000_000 + (vis as i32), vis)
         } else {
-            (win_rank, (e.visits as i32) * 1000 + (q * 100.0) as i32, e.visits)
+            (win_rank, (vis as i32) * 1000 + (q * 100.0) as i32, vis)
         }
     };
 
@@ -1430,100 +1455,36 @@ fn print_mcts_info(
     }
 }
 
-struct WorkerOut {
-    rollouts: u64,
-    sum_depth: u64,
-    max_depth: usize,
-    root_term: u8,
-    /// Per-root-edge `(mv, visits, shared_q, child_terminal)` for multi-thread aggregation.
-    root_stats: Vec<(Move, u32, f32, u8)>,
-    best_mv: Move,
-    best_q: f32,
-    pv: Vec<Move>,
-}
-
+/// Shared-DAG worker loop: every thread concurrently descends, expands via CAS,
+/// evaluates via its thread-local Finny cache + shared lock-free eval TT, and
+/// backs up via lock-free atomic adds with virtual-loss removal.
 #[allow(clippy::too_many_arguments)]
-fn run_mcts_worker(
-    arena: &mut MctsArena,
+fn shared_dag_worker(
+    arena: &MctsArena,
     pos: &mut Position,
-    limits: &Limits,
+    root_ic: bool,
     cfg: MctsConfig,
     net: Option<&EvalCore>,
     ext_pol: Option<&ExtPolicyPair>,
     finny: &mut FinnyTable,
     screlu_finny: &mut ScreluFinny,
-    shared_tt: Option<&SharedEvalTT>,
-    smp_stop: Option<&AtomicBool>,
-    shared_rollouts: Option<&AtomicU64>,
+    smp_stop: &AtomicBool,
+    shared_rollouts: &AtomicU64,
+    multi_thread: bool,
     is_main: bool,
     start: Instant,
     soft: Option<Duration>,
     hard: Option<Duration>,
     time_managed: bool,
     node_limit: Option<u64>,
-) -> WorkerOut {
-    let root_ic = pos.in_check(pos.stm);
+) -> (u64, u64, usize) {
     let root_idx = 0usize;
-    let reused = limits.searchmoves.is_empty() && arena.try_reuse_subtree(pos.zobrist);
-    let root_v = if reused {
-        arena.nodes[root_idx].q_mean
-    } else {
-        arena.nodes.clear();
-        arena.edges.clear();
-        arena.dag_tt.fill(0);
-        let (rv, _root_term) = eval_leaf(pos, root_ic, cfg.use_qsearch, net, finny, screlu_finny);
-        arena.nodes.push(MctsNode::new(pos.zobrist, rv, TERM_NONE));
-        arena.dag_insert(pos.zobrist, root_idx);
-        if let Some((_tv, _tt)) = expand_node(
-            arena,
-            root_idx,
-            pos,
-            root_ic,
-            true,
-            &limits.searchmoves,
-            &cfg,
-            ext_pol,
-        ) {
-            return WorkerOut {
-                rollouts: 0,
-                sum_depth: 0,
-                max_depth: 1,
-                root_term: if root_ic { TERM_LOSS } else { TERM_DRAW },
-                root_stats: Vec::new(),
-                best_mv: Move::NULL,
-                best_q: if root_ic { 0.0 } else { 0.5 },
-                pv: Vec::new(),
-            };
-        }
-        rv
-    };
-    arena.last_root_pos = Some(pos.clone());
-
-    // Single legal move fast exit in timed games.
-    if time_managed && arena.nodes[root_idx].num_edges == 1 {
-        let only_mv = arena.edges[arena.nodes[root_idx].first_edge as usize].mv;
-        return WorkerOut {
-            rollouts: 1,
-            sum_depth: 1,
-            max_depth: 1,
-            root_term: TERM_NONE,
-            root_stats: vec![(only_mv, 1, root_v, TERM_NONE)],
-            best_mv: only_mv,
-            best_q: root_v,
-            pv: vec![only_mv],
-        };
-    }
-
-    if cfg.use_scout && arena.nodes[root_idx].terminal == TERM_NONE {
-        scout_node(arena, root_idx, pos, net, finny, screlu_finny);
-    }
-
     let mut path_nodes = [0usize; MAX_TREE_PLY];
     let mut path_edges = [0usize; MAX_TREE_PLY];
     let mut path_moves = [Move::NULL; MAX_TREE_PLY];
 
-    let mut total_rollouts: u64 = 0;
-    let mut reported_rollouts: u64 = 0;
+    let mut local_rollouts: u64 = 0;
+    let mut reported: u64 = 0;
     let mut sum_depth: u64 = 0;
     let mut max_depth: usize = 1;
     let mut last_info_time = start;
@@ -1532,55 +1493,53 @@ fn run_mcts_worker(
     let mut best_changes: u32 = 0;
 
     loop {
-        if let Some(nl) = node_limit {
-            let cur_tot = if let Some(sr) = shared_rollouts {
-                sr.load(Ordering::Relaxed)
-            } else {
-                total_rollouts
-            };
-            if cur_tot >= nl {
-                break;
-            }
-        }
-        if (total_rollouts & 127) == 0 && total_rollouts > 0 {
-            if let Some(sr) = shared_rollouts {
-                let d = total_rollouts - reported_rollouts;
-                if d > 0 {
-                    sr.fetch_add(d, Ordering::Relaxed);
-                    reported_rollouts = total_rollouts;
-                }
-            }
-            if STOP_REQUESTED.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Some(ss) = smp_stop {
-                if ss.load(Ordering::Relaxed) {
+        if (local_rollouts & 63) == 0 && local_rollouts > 0 {
+            let delta = local_rollouts - reported;
+            let tot = shared_rollouts.fetch_add(delta, Ordering::Relaxed) + delta;
+            reported = local_rollouts;
+
+            if let Some(nl) = node_limit {
+                if tot >= nl {
+                    smp_stop.store(true, Ordering::Relaxed);
                     break;
                 }
+            }
+            if STOP_REQUESTED.load(Ordering::Relaxed) || smp_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if !arena.has_capacity(256) {
+                smp_stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            if tot >= 64 && arena.nodes[root_idx].terminal.load(Ordering::Relaxed) != TERM_NONE {
+                smp_stop.store(true, Ordering::Relaxed);
+                break;
             }
             if is_main && !PONDERING.load(Ordering::Acquire) {
                 let el = start.elapsed();
                 if let Some(h) = hard {
                     if el >= h {
+                        smp_stop.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
                 if let Some(s) = soft {
                     if !time_managed {
                         if el >= s {
+                            smp_stop.store(true, Ordering::Relaxed);
                             break;
                         }
-                    } else if total_rollouts >= 256 {
+                    } else if tot >= 256 {
                         let (b1, b2) = best_root_edges(arena, root_idx);
                         if let Some(e1) = b1 {
-                            let mv1 = arena.edges[e1].mv;
+                            let mv1 = arena.edges[e1].get_move();
                             if prev_best_mv != Move::NULL && mv1 != prev_best_mv {
                                 best_changes = best_changes.saturating_add(1);
                             }
                             prev_best_mv = mv1;
 
-                            let v1 = arena.edges[e1].visits;
-                            let v2 = b2.map_or(0, |e2| arena.edges[e2].visits);
+                            let v1 = arena.edges[e1].visits.load(Ordering::Relaxed);
+                            let v2 = b2.map_or(0, |e2| arena.edges[e2].visits.load(Ordering::Relaxed));
                             let el_ms = el.as_millis().max(1) as f64;
                             let soft_ms = s.as_millis().max(1) as f64;
 
@@ -1593,12 +1552,14 @@ fn run_mcts_worker(
                             let adj_soft = (soft_ms * scale)
                                 .min(hard.map_or(soft_ms * 2.0, |h| h.as_millis() as f64));
                             if el_ms >= adj_soft {
+                                smp_stop.store(true, Ordering::Relaxed);
                                 break;
                             }
                             if el_ms >= soft_ms * 0.45 && v1 > v2 {
-                                let rate = (total_rollouts as f64) / el_ms;
+                                let rate = (tot as f64) / el_ms;
                                 let rem_rollouts = (rate * (adj_soft - el_ms).max(0.0)) as u32;
                                 if v2 + rem_rollouts < v1 {
+                                    smp_stop.store(true, Ordering::Relaxed);
                                     break;
                                 }
                             }
@@ -1608,16 +1569,7 @@ fn run_mcts_worker(
             }
         }
 
-        if total_rollouts >= 64 && arena.nodes[root_idx].terminal != TERM_NONE {
-            break;
-        }
-        // Stop cleanly if the edge/node arena is full so a thread never spins
-        // shallowly and pollutes multi-threaded root visit counts.
-        if !arena.has_capacity(256) {
-            break;
-        }
-
-        // 1. SELECTION: descend from root to an unexpanded leaf or terminal.
+        // 1. SELECTION: lock-free descent with virtual loss on each traversed edge.
         let mut cur = root_idx;
         let mut ply = 0usize;
         let mut cur_ic = root_ic;
@@ -1625,52 +1577,55 @@ fn run_mcts_worker(
         let mut leaf_term = TERM_NONE;
 
         loop {
-            let node = arena.nodes[cur];
-            if node.terminal != TERM_NONE {
-                leaf_term = node.terminal;
-                leaf_v = match leaf_term {
+            let node = &arena.nodes[cur];
+            let nt = node.terminal.load(Ordering::Relaxed);
+            if nt != TERM_NONE {
+                leaf_term = nt;
+                leaf_v = match nt {
                     TERM_WIN => 1.0,
                     TERM_LOSS => 0.0,
                     _ => 0.5,
                 };
                 break;
             }
-            if !node.is_expanded() || node.num_edges == 0 {
-                if node.visits > 0 && ply + 1 < MAX_TREE_PLY {
+            let st = node.state.load(Ordering::Acquire);
+            if st != STATE_EXPANDED {
+                if st == STATE_UNEXPANDED
+                    && node.visits.load(Ordering::Relaxed) > 0
+                    && ply + 1 < MAX_TREE_PLY
+                {
                     if let Some((tv, tt)) =
-                        expand_node(arena, cur, pos, cur_ic, false, &[], &cfg, ext_pol)
+                        try_expand_node(arena, cur, pos, cur_ic, false, &[], &cfg, ext_pol)
                     {
                         leaf_v = tv;
                         leaf_term = tt;
                         break;
                     }
-                    if !arena.nodes[cur].is_expanded() {
-                        leaf_v = node.eval_v;
+                    // Successfully expanded; check num_edges.
+                    if arena.nodes[cur].num_edges.load(Ordering::Relaxed) == 0 {
+                        leaf_v = arena.nodes[cur].eval_v();
+                        leaf_term = arena.nodes[cur].terminal.load(Ordering::Relaxed);
                         break;
                     }
                 } else {
-                    leaf_v = node.eval_v;
+                    leaf_v = node.eval_v();
                     break;
                 }
+            } else if node.num_edges.load(Ordering::Relaxed) == 0 {
+                leaf_v = node.eval_v();
+                break;
             }
-            if cfg.use_scout
-                && ply > 0
-                && arena.nodes[cur].visits >= 64
-                && (arena.nodes[cur].flags & FLAG_SCOUTED) == 0
-            {
-                if scout_node(arena, cur, pos, net, finny, screlu_finny).is_some() {
-                    leaf_v = 1.0;
-                    leaf_term = TERM_WIN;
-                    break;
-                }
-            }
+
             if ply + 1 >= MAX_TREE_PLY {
-                leaf_v = node.eval_v;
+                leaf_v = node.eval_v();
                 break;
             }
 
             let ei = select_edge(arena, cur, ply == 0, &cfg);
-            let mv = arena.edges[ei].mv;
+            if multi_thread {
+                arena.edges[ei].vloss.fetch_add(1, Ordering::Relaxed);
+            }
+            let mv = arena.edges[ei].get_move();
             path_nodes[ply] = cur;
             path_edges[ply] = ei;
             path_moves[ply] = mv;
@@ -1679,7 +1634,7 @@ fn run_mcts_worker(
             cur_ic = pos.in_check(pos.stm);
             ply += 1;
 
-            let child_idx = arena.edges[ei].child as usize;
+            let child_idx = arena.edges[ei].child.load(Ordering::Acquire) as usize;
             if child_idx != 0 {
                 if (pos.halfmove >= 4 && (pos.halfmove >= 100 || pos.is_repetition(ply, ply)))
                     || path_nodes[..ply].contains(&child_idx)
@@ -1692,18 +1647,23 @@ fn run_mcts_worker(
                 continue;
             }
 
-            // 2. EXPANSION + EVALUATION (or DAG transposition link!) of newly reached child.
+            // 2. NEW LEAF / DAG TRANSPOSITION LINK
             let is_draw = (pos.halfmove >= 4
                 && (pos.halfmove >= 100 || pos.is_repetition(ply, ply)))
                 || pos.is_insufficient_material();
 
             if !is_draw && pos.halfmove <= 20 {
                 if let Some(existing_idx) = arena.dag_probe(pos.zobrist) {
-                    let en = arena.nodes[existing_idx];
-                    if en.terminal != TERM_DRAW && !path_nodes[..ply].contains(&existing_idx) {
-                        arena.edges[ei].child = existing_idx as u32;
-                        leaf_v = en.q_mean;
-                        leaf_term = en.terminal;
+                    let et = arena.nodes[existing_idx].terminal.load(Ordering::Relaxed);
+                    if et != TERM_DRAW && !path_nodes[..ply].contains(&existing_idx) {
+                        let _ = arena.edges[ei].child.compare_exchange(
+                            0,
+                            existing_idx as u32,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        leaf_v = arena.nodes[existing_idx].q_mean();
+                        leaf_term = et;
                         break;
                     }
                 }
@@ -1750,77 +1710,64 @@ fn run_mcts_worker(
                 }
                 if let Some(t) = check_terminal {
                     t
-                } else if !cfg.use_qsearch {
-                    let ev = eval_static_cached(arena, pos, net, finny, screlu_finny, shared_tt);
-                    (ev, TERM_NONE)
                 } else {
-                    eval_leaf(pos, cur_ic, cfg.use_qsearch, net, finny, screlu_finny)
+                    eval_leaf(arena, pos, cur_ic, cfg.use_qsearch, net, finny, screlu_finny)
                 }
             };
 
-            if arena.has_capacity(0) {
-                let new_idx = arena.nodes.len();
-                let mut leaf_node = MctsNode::new(pos.zobrist, v, term);
-                leaf_node.visits = 1;
-                arena.nodes.push(leaf_node);
-                arena.edges[ei].child = new_idx as u32;
-                if term != TERM_DRAW && pos.halfmove <= 20 {
-                    arena.dag_insert(pos.zobrist, new_idx);
+            let new_idx = arena.node_len.fetch_add(1, Ordering::Relaxed);
+            if new_idx < arena.nodes.len() {
+                arena.nodes[new_idx].init(pos.zobrist, v, term, 1);
+                if arena.edges[ei]
+                    .child
+                    .compare_exchange(0, new_idx as u32, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    if term != TERM_DRAW && pos.halfmove <= 20 {
+                        arena.dag_insert(pos.zobrist, new_idx);
+                    }
                 }
-                cur = new_idx;
             }
             leaf_v = v;
             leaf_term = term;
             break;
         }
 
+        // Unmake all moves cleanly back to root.
         for k in (0..ply).rev() {
             pos.unmake_move(path_moves[k]);
         }
 
-        // 3. BACKUP + MCTS-Solver terminal propagation.
-        if cur < arena.nodes.len() && ply == 0 {
-            let n = &mut arena.nodes[cur];
-            n.visits = n.visits.saturating_add(1);
-            n.q_mean += (leaf_v - n.q_mean) / (n.visits as f32);
-        }
-
+        // 3. LOCK-FREE BACKUP + VIRTUAL LOSS REMOVAL + MCTS-SOLVER PROPAGATION
         let mut v_up = leaf_v;
         let mut child_term = leaf_term;
         for k in (0..ply).rev() {
             v_up = 1.0 - v_up;
             let p_idx = path_nodes[k];
             let ei = path_edges[k];
+            let edge = &arena.edges[ei];
+            let p_node = &arena.nodes[p_idx];
 
-            let edge = &mut arena.edges[ei];
-            edge.visits = edge.visits.saturating_add(1);
-            edge.q_mean += (v_up - edge.q_mean) / (edge.visits as f32);
-
-            let p_node = &mut arena.nodes[p_idx];
-            p_node.visits = p_node.visits.saturating_add(1);
-            p_node.q_mean += (v_up - p_node.q_mean) / (p_node.visits as f32);
-
-            if p_node.terminal == TERM_NONE {
+            // MCTS-Solver propagation.
+            let p_term = p_node.terminal.load(Ordering::Relaxed);
+            if p_term == TERM_NONE {
                 if child_term == TERM_LOSS {
-                    p_node.terminal = TERM_WIN;
-                    p_node.q_mean = 1.0;
-                    edge.q_mean = 1.0;
+                    p_node.terminal.store(TERM_WIN, Ordering::Relaxed);
                     v_up = 1.0;
                     child_term = TERM_WIN;
                 } else if child_term == TERM_WIN {
-                    let start = p_node.first_edge as usize;
-                    let end = start + p_node.num_edges as usize;
+                    let start = p_node.first_edge.load(Ordering::Relaxed) as usize;
+                    let end = start + p_node.num_edges.load(Ordering::Relaxed) as usize;
                     let mut all_lose = true;
                     for ci in start..end {
-                        let c = arena.edges[ci].child;
-                        if c == 0 || arena.nodes[c as usize].terminal != TERM_WIN {
+                        let c = arena.edges[ci].child.load(Ordering::Acquire) as usize;
+                        if c == 0 || arena.nodes[c].terminal.load(Ordering::Relaxed) != TERM_WIN {
                             all_lose = false;
                             break;
                         }
                     }
                     if all_lose {
-                        arena.nodes[p_idx].terminal = TERM_LOSS;
-                        arena.nodes[p_idx].q_mean = 0.0;
+                        p_node.terminal.store(TERM_LOSS, Ordering::Relaxed);
                         v_up = 0.0;
                         child_term = TERM_LOSS;
                     } else {
@@ -1830,78 +1777,51 @@ fn run_mcts_worker(
                     child_term = TERM_NONE;
                 }
             } else {
-                child_term = arena.nodes[p_idx].terminal;
+                child_term = p_term;
             }
+
+            let q_fp = ((v_up as f64) * Q_SCALE).round() as u64;
+            edge.q_sum.fetch_add(q_fp, Ordering::Relaxed);
+            edge.visits.fetch_add(1, Ordering::Relaxed);
+            if multi_thread {
+                edge.vloss.fetch_sub(1, Ordering::Relaxed);
+            }
+            p_node.q_sum.fetch_add(q_fp, Ordering::Relaxed);
+            p_node.visits.fetch_add(1, Ordering::Relaxed);
         }
 
-        total_rollouts += 1;
+        local_rollouts += 1;
         sum_depth += ply as u64;
         if ply > max_depth {
             max_depth = ply;
         }
 
         if is_main
-            && total_rollouts >= last_info_rollouts + 512
+            && local_rollouts >= last_info_rollouts + 512
             && last_info_time.elapsed() >= Duration::from_millis(120)
         {
             let pv = extract_pv(arena, root_idx, 16);
             if let (Some(b1), _) = best_root_edges(arena, root_idx) {
-                let q = edge_q_shared(arena, arena.edges[b1]);
-                let term = arena.nodes[root_idx].terminal;
-                let avg_d = (sum_depth / total_rollouts.max(1)) as u32;
-                let disp_nodes = shared_rollouts
-                    .map_or(total_rollouts, |sr| sr.load(Ordering::Relaxed).max(total_rollouts));
+                let e = &arena.edges[b1];
+                let q = edge_q_shared(arena, e, e.visits.load(Ordering::Relaxed));
+                let term = arena.nodes[root_idx].terminal.load(Ordering::Relaxed);
+                let avg_d = (sum_depth / local_rollouts.max(1)) as u32;
+                let disp_nodes = shared_rollouts.load(Ordering::Relaxed).max(local_rollouts);
                 print_mcts_info(pos, avg_d, max_depth, q, term, disp_nodes, start.elapsed(), &pv);
             }
             last_info_time = Instant::now();
-            last_info_rollouts = total_rollouts;
+            last_info_rollouts = local_rollouts;
         }
     }
 
-    if let Some(sr) = shared_rollouts {
-        let d = total_rollouts - reported_rollouts;
-        if d > 0 {
-            sr.fetch_add(d, Ordering::Relaxed);
-        }
+    let delta = local_rollouts - reported;
+    if delta > 0 {
+        shared_rollouts.fetch_add(delta, Ordering::Relaxed);
     }
-
-    let pv = extract_pv(arena, root_idx, 20);
-    let (b1, _) = best_root_edges(arena, root_idx);
-    let (best_mv, best_q) = if let Some(ei) = b1 {
-        (arena.edges[ei].mv, edge_q_shared(arena, arena.edges[ei]))
-    } else {
-        (Move::NULL, 0.5)
-    };
-
-    let r_node = arena.nodes[root_idx];
-    let r_start = r_node.first_edge as usize;
-    let r_end = r_start + r_node.num_edges as usize;
-    let mut root_stats = Vec::with_capacity(r_node.num_edges as usize);
-    for ei in r_start..r_end {
-        let e = arena.edges[ei];
-        let ct = if e.child != 0 {
-            arena.nodes[e.child as usize].terminal
-        } else {
-            TERM_NONE
-        };
-        root_stats.push((e.mv, e.visits, edge_q_shared(arena, e), ct));
-    }
-
-    WorkerOut {
-        rollouts: total_rollouts,
-        sum_depth,
-        max_depth,
-        root_term: r_node.terminal,
-        root_stats,
-        best_mv,
-        best_q,
-        pv,
-    }
+    (local_rollouts, sum_depth, max_depth)
 }
 
-/// Run Alnitak (PUCT-MCTS) search using `searcher`'s NNUE snapshot, Finny caches,
-/// and reusable DAG arenas (1T fast-path or multi-threaded root-parallel DAG with
-/// shared lock-free eval TT and aggregated LCB root voting).
+/// Run Alnitak (Lock-Free Shared-DAG Virtual-Loss PUCT-MCTS).
 pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits) -> (Move, i32) {
     STOP_REQUESTED.store(false, Ordering::Relaxed);
     let start = Instant::now();
@@ -1928,248 +1848,184 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
         .mcts_arena
         .get_or_insert_with(|| MctsArena::new(cfg.hash_mb));
 
-    if threads <= 1 {
-        let out = run_mcts_worker(
+    let root_ic = pos.in_check(pos.stm);
+    let root_idx = 0usize;
+    let reused = limits.searchmoves.is_empty() && arena.try_reuse_subtree(pos.zobrist);
+    let root_v = if reused {
+        arena.nodes[root_idx].q_mean()
+    } else {
+        arena.reset_dag();
+        let (rv, _rt) = eval_leaf(
             arena,
             pos,
-            limits,
+            root_ic,
+            cfg.use_qsearch,
+            net.as_ref(),
+            &mut searcher.finny,
+            &mut searcher.screlu_finny,
+        );
+        arena.nodes[root_idx].init(pos.zobrist, rv, TERM_NONE, 1);
+        arena.node_len.store(1, Ordering::Relaxed);
+        arena.dag_insert(pos.zobrist, root_idx);
+        if let Some((_tv, _tt)) = try_expand_node(
+            arena,
+            root_idx,
+            pos,
+            root_ic,
+            true,
+            &limits.searchmoves,
+            &cfg,
+            ext_pol.as_deref(),
+        ) {
+            return (Move::NULL, if root_ic { -MATE } else { 0 });
+        }
+        rv
+    };
+    arena.last_root_pos = Some(pos.clone());
+
+    if time_managed && arena.nodes[root_idx].num_edges.load(Ordering::Relaxed) == 1 {
+        let only_mv = arena.edges[arena.nodes[root_idx].first_edge.load(Ordering::Relaxed) as usize].get_move();
+        let cp = winprob_to_cp(root_v);
+        print_mcts_info(pos, 1, 1, root_v, TERM_NONE, 1, start.elapsed(), &[only_mv]);
+        searcher.nodes = 1;
+        searcher.best_move = only_mv;
+        searcher.best_score = cp;
+        searcher.best_pv = vec![only_mv];
+        return (only_mv, cp);
+    }
+
+    let smp_stop = AtomicBool::new(false);
+    let shared_rollouts = AtomicU64::new(0);
+
+    let (total_rollouts, total_depth, max_depth) = if threads <= 1 {
+        shared_dag_worker(
+            arena,
+            pos,
+            root_ic,
             cfg,
             net.as_ref(),
             ext_pol.as_deref(),
             &mut searcher.finny,
             &mut searcher.screlu_finny,
-            None,
-            None,
-            None,
+            &smp_stop,
+            &shared_rollouts,
+            false,
             true,
             start,
             soft,
             hard,
             time_managed,
             node_limit,
-        );
-        let avg_d = (out.sum_depth / out.rollouts.max(1)) as u32;
-        let best_cp = match out.root_term {
-            TERM_WIN => MATE - (out.pv.len() as i32).max(1),
-            TERM_LOSS => -MATE + (out.pv.len() as i32).max(1),
-            _ => winprob_to_cp(out.best_q),
-        };
-        print_mcts_info(
-            pos,
-            avg_d,
-            out.max_depth,
-            out.best_q,
-            out.root_term,
-            out.rollouts,
-            start.elapsed(),
-            &out.pv,
-        );
-        searcher.nodes = out.rollouts;
-        searcher.seldepth = out.max_depth;
-        searcher.best_move = out.best_mv;
-        searcher.best_score = best_cp;
-        searcher.best_pv = out.pv;
-        return (out.best_mv, best_cp);
-    }
+        )
+    } else {
+        // Ensure persistent per-helper Finny caches exist (allocated ONCE, never per-move!).
+        let mut helper_finnys = std::mem::take(&mut arena.helper_finnys);
+        while helper_finnys.len() < threads - 1 {
+            helper_finnys.push((FinnyTable::new(), ScreluFinny::new()));
+        }
+        helper_finnys.truncate(threads - 1);
 
-    // Multi-threaded Alnitak: persistent per-thread DAG arenas & Finny caches + shared lock-free eval TT.
-    let per_thread_mb = (cfg.hash_mb / threads).max(32);
-    let shared_tt = Arc::clone(
-        arena
-            .shared_eval_tt
-            .get_or_insert_with(|| Arc::new(SharedEvalTT::new())),
-    );
-    let mut helper_workers = std::mem::take(&mut arena.helper_workers);
-    while helper_workers.len() < threads - 1 {
-        helper_workers.push((
-            MctsArena::new(per_thread_mb),
-            FinnyTable::new(),
-            ScreluFinny::new(),
-        ));
-    }
-    helper_workers.truncate(threads - 1);
+        let arena_ref: &MctsArena = arena;
+        let smp_stop_ref = &smp_stop;
+        let shared_rollouts_ref = &shared_rollouts;
+        let net_ref = net.as_ref();
+        let pol_ref = ext_pol.as_deref();
 
-    let smp_stop = Arc::new(AtomicBool::new(false));
-    let shared_rollouts = Arc::new(AtomicU64::new(0));
-
-    let (main_out, helper_outs) = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(helper_workers.len());
-        for (i, (h_arena, h_finny, h_sfinny)) in helper_workers.iter_mut().enumerate() {
-            let tid = i + 1;
-            let mut h_pos = pos.clone();
-            let mut h_cfg = cfg;
-            // Diversify cpuct & root temperature across threads (Lazy-MCTS).
-            match tid % 3 {
-                1 => {
-                    h_cfg.cpuct *= 0.88;
-                    h_cfg.root_policy_temp *= 0.92;
+        let (m_res, h_res) = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(helper_finnys.len());
+            for (i, (h_finny, h_sfinny)) in helper_finnys.iter_mut().enumerate() {
+                let tid = i + 1;
+                let mut h_pos = pos.clone();
+                let mut h_cfg = cfg;
+                // Gentle per-thread cpuct spread complements virtual loss cleanly.
+                match tid % 3 {
+                    1 => h_cfg.cpuct *= 0.94,
+                    2 => h_cfg.cpuct *= 1.07,
+                    _ => {}
                 }
-                2 => {
-                    h_cfg.cpuct *= 1.15;
-                    h_cfg.root_policy_temp *= 1.10;
-                }
-                _ => {
-                    h_cfg.cpuct *= 1.03;
-                    h_cfg.root_policy_temp *= 1.04;
-                }
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            crate::search::set_high_qos();
+                            shared_dag_worker(
+                                arena_ref,
+                                &mut h_pos,
+                                root_ic,
+                                h_cfg,
+                                net_ref,
+                                pol_ref,
+                                h_finny,
+                                h_sfinny,
+                                smp_stop_ref,
+                                shared_rollouts_ref,
+                                true,
+                                false,
+                                start,
+                                soft,
+                                hard,
+                                time_managed,
+                                node_limit,
+                            )
+                        })
+                        .expect("spawn alnitak helper"),
+                );
             }
-            let h_net = net.clone();
-            let h_pol = ext_pol.clone();
-            let h_stt = Arc::clone(&shared_tt);
-            let h_stop = Arc::clone(&smp_stop);
-            let h_sr = Arc::clone(&shared_rollouts);
-            handles.push(
-                std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(s, move || {
-                        crate::search::set_high_qos();
-                        run_mcts_worker(
-                            h_arena,
-                            &mut h_pos,
-                            limits,
-                            h_cfg,
-                            h_net.as_ref(),
-                            h_pol.as_deref(),
-                            h_finny,
-                            h_sfinny,
-                            Some(&h_stt),
-                            Some(&h_stop),
-                            Some(&h_sr),
-                            false,
-                            start,
-                            soft,
-                            hard,
-                            time_managed,
-                            node_limit,
-                        )
-                    })
-                    .expect("spawn mcts helper"),
+
+            let mr = shared_dag_worker(
+                arena_ref,
+                pos,
+                root_ic,
+                cfg,
+                net_ref,
+                pol_ref,
+                &mut searcher.finny,
+                &mut searcher.screlu_finny,
+                smp_stop_ref,
+                shared_rollouts_ref,
+                true,
+                true,
+                start,
+                soft,
+                hard,
+                time_managed,
+                node_limit,
             );
-        }
-
-        let m_out = run_mcts_worker(
-            arena,
-            pos,
-            limits,
-            cfg,
-            net.as_ref(),
-            ext_pol.as_deref(),
-            &mut searcher.finny,
-            &mut searcher.screlu_finny,
-            Some(&shared_tt),
-            Some(&smp_stop),
-            Some(&shared_rollouts),
-            true,
-            start,
-            soft,
-            hard,
-            time_managed,
-            node_limit,
-        );
-        smp_stop.store(true, Ordering::Relaxed);
-        let mut h_outs = Vec::with_capacity(handles.len());
-        for h in handles {
-            h_outs.push(h.join().expect("join mcts helper"));
-        }
-        (m_out, h_outs)
-    });
-
-    arena.helper_workers = helper_workers;
-
-    // Aggregate root move visits & visit-weighted Q across ALL threads, then apply LCB!
-    let mut agg_moves: Vec<(Move, u64, f64, bool, bool)> = Vec::new(); // (mv, visits, q*v, any_win, all_loss)
-    let mut total_rollouts = main_out.rollouts;
-    let mut total_depth = main_out.sum_depth;
-    let mut max_depth = main_out.max_depth;
-
-    let all_outs: Vec<&WorkerOut> = std::iter::once(&main_out)
-        .chain(helper_outs.iter())
-        .collect();
-    for &wo in &all_outs {
-        if wo as *const _ != &main_out as *const _ {
-            total_rollouts += wo.rollouts;
-            total_depth += wo.sum_depth;
-            if wo.max_depth > max_depth {
-                max_depth = wo.max_depth;
+            smp_stop_ref.store(true, Ordering::Relaxed);
+            let mut hrs = Vec::with_capacity(handles.len());
+            for h in handles {
+                hrs.push(h.join().expect("join alnitak helper"));
             }
-        }
-        for &(mv, vis, q, ct) in &wo.root_stats {
-            let is_win = ct == TERM_LOSS;
-            let is_loss = ct == TERM_WIN;
-            if let Some(entry) = agg_moves.iter_mut().find(|x| x.0 == mv) {
-                entry.1 += vis as u64;
-                entry.2 += (q as f64) * (vis as f64);
-                entry.3 |= is_win;
-                entry.4 &= is_loss;
-            } else {
-                agg_moves.push((mv, vis as u64, (q as f64) * (vis as f64), is_win, is_loss));
-            }
-        }
-    }
-
-    let max_agg_v = agg_moves.iter().map(|x| x.1).max().unwrap_or(0);
-    let use_lcb = max_agg_v >= 64;
-    let lcb_min_v = (max_agg_v / 4).max(32);
-
-    let mut best_mv = main_out.best_mv;
-    let mut best_q = main_out.best_q;
-    let mut best_rank: (u8, i64, u64) = (0, i64::MIN, 0);
-    let mut root_term_final = TERM_NONE;
-
-    for &(mv, vis, q_sum, any_win, all_loss) in &agg_moves {
-        let q = if vis > 0 { (q_sum / (vis as f64)) as f32 } else { 0.5 };
-        let win_rank = if any_win {
-            2u8
-        } else if all_loss {
-            0u8
-        } else {
-            1u8
-        };
-        let rank = if use_lcb && vis >= lcb_min_v {
-            let lcb = (q as f64) - 0.55 / (vis as f64).sqrt();
-            (win_rank, (lcb * 1_000_000.0) as i64, vis)
-        } else if use_lcb {
-            (win_rank, -1_000_000 + (vis as i64), vis)
-        } else {
-            (win_rank, (vis as i64) * 1000 + (q * 100.0) as i64, vis)
-        };
-        if rank > best_rank {
-            best_rank = rank;
-            best_mv = mv;
-            best_q = q;
-            root_term_final = if any_win {
-                TERM_WIN
-            } else if all_loss {
-                TERM_LOSS
-            } else {
-                TERM_NONE
-            };
-        }
-    }
-
-    // Pick PV from the thread that searched `best_mv` deepest (most visits).
-    let best_pv = all_outs
-        .iter()
-        .filter(|wo| wo.pv.first().copied() == Some(best_mv))
-        .max_by_key(|wo| {
-            wo.root_stats
-                .iter()
-                .find(|x| x.0 == best_mv)
-                .map_or(0, |x| x.1)
-        })
-        .map(|wo| wo.pv.clone())
-        .unwrap_or_else(|| {
-            if best_mv != Move::NULL {
-                vec![best_mv]
-            } else {
-                main_out.pv.clone()
-            }
+            (mr, hrs)
         });
 
+        arena.helper_finnys = helper_finnys;
+        let mut tot_r = m_res.0;
+        let mut tot_d = m_res.1;
+        let mut mx_d = m_res.2;
+        for (r, d, m) in h_res {
+            tot_r += r;
+            tot_d += d;
+            if m > mx_d {
+                mx_d = m;
+            }
+        }
+        (tot_r, tot_d, mx_d)
+    };
+
+    let pv = extract_pv(arena, root_idx, 20);
+    let (b1, _) = best_root_edges(arena, root_idx);
+    let (best_mv, best_q) = if let Some(ei) = b1 {
+        let e = &arena.edges[ei];
+        (e.get_move(), edge_q_shared(arena, e, e.visits.load(Ordering::Relaxed)))
+    } else {
+        (Move::NULL, 0.5)
+    };
+    let root_term_final = arena.nodes[root_idx].terminal.load(Ordering::Relaxed);
     let avg_d = (total_depth / total_rollouts.max(1)) as u32;
     let best_cp = match root_term_final {
-        TERM_WIN => MATE - (best_pv.len() as i32).max(1),
-        TERM_LOSS => -MATE + (best_pv.len() as i32).max(1),
+        TERM_WIN => MATE - (pv.len() as i32).max(1),
+        TERM_LOSS => -MATE + (pv.len() as i32).max(1),
         _ => winprob_to_cp(best_q),
     };
     print_mcts_info(
@@ -2180,14 +2036,14 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
         root_term_final,
         total_rollouts,
         start.elapsed(),
-        &best_pv,
+        &pv,
     );
 
     searcher.nodes = total_rollouts;
     searcher.seldepth = max_depth;
     searcher.best_move = best_mv;
     searcher.best_score = best_cp;
-    searcher.best_pv = best_pv;
+    searcher.best_pv = pv;
     (best_mv, best_cp)
 }
 
@@ -2229,5 +2085,46 @@ mod tests {
         let (mv, _score) = s.search(&mut pos, lim);
         assert_ne!(mv, Move::NULL);
         assert!(s.nodes >= 2000);
+    }
+
+    #[test]
+    fn ext_policy_parity_if_configured() {
+        let Ok(dir) = std::env::var("ALNITAK_PARITY_DIR") else {
+            return;
+        };
+        let p = std::path::Path::new(&dir);
+        let pair = ExtPolicyPair {
+            mg: ExtPolicyHalf::load(&p.join("mg-policy.bin"), false).unwrap(),
+            eg: ExtPolicyHalf::load(&p.join("eg-policy.bin"), true).unwrap(),
+        };
+        let fens = [
+            // 0: MG, White STM, standard
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            // 1: MG, White STM, castling + captures + SEE
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            // 2: MG, Black STM, king on queenside (c8 -> file 2 <= 3, file-mirror!) + en passant
+            "2kr1b1r/ppp1pppp/2n2n2/3pP3/3P4/2N2N2/PPP2PPP/R1BQKB1R b KQ - 0 6",
+            // 3: EG, White STM, king on b6 (file 1 <= 3, file-mirror!) + underpromotions + captures
+            "3r2k1/2P2ppp/1K6/8/8/8/5PPP/3R4 w - - 0 1",
+        ];
+        for (fi, fen) in fens.iter().enumerate() {
+            let pos = Position::from_fen(fen);
+            let mut ml = MoveList::new();
+            pos.generate_pseudo(&mut ml);
+            let pinned = pos.blockers_for_king(pos.stm) & pos.occ[pos.stm.idx()];
+            let in_check = pos.in_check(pos.stm);
+            let mut legal = Vec::new();
+            for i in 0..ml.len {
+                let m = ml.get(i);
+                if pos.is_legal_fast(m, pinned, in_check) {
+                    legal.push(m);
+                }
+            }
+            let mut out = vec![0.0f32; legal.len()];
+            pair.eval_moves(&pos, &legal, &mut out);
+            for (m, &l) in legal.iter().zip(out.iter()) {
+                println!("PARITY {} {} {:.6}", fi, pos.format_uci_move(*m), l);
+            }
+        }
     }
 }
