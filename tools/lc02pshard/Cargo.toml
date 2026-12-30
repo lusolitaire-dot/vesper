@@ -1,0 +1,13 @@
+[package]
+name = "lc02pshard"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+flate2 = "1.0"
+tar = "0.4"
+tempest = { path = "../.." }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
