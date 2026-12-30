@@ -530,7 +530,7 @@ pub fn run() {
                 println!("option name MctsQsearch type check default false");
                 println!("option name MctsScout type check default false");
                 println!("option name MctsPolicyDir type string default <empty>");
-                println!("option name MctsCpuct type spin default 165 min 50 max 400");
+                println!("option name MctsCpuct type spin default 115 min 50 max 400");
                 println!("option name MctsDynamism type spin default 50 min 0 max 100");
                 #[cfg(any(feature = "embed-net", feature = "embed-screlu"))]
                 println!("option name EvalFile type string default <embedded>");
