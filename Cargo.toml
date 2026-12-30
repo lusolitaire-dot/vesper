@@ -1,8 +1,8 @@
 [package]
 name = "tempest"
-version = "1.2.1"
+version = "1.3.0"
 edition = "2021"
-description = "Vesper — a fast, aggressive Rust chess engine with original SCReLU NNUE"
+description = "Vesper — a fast, aggressive Rust chess engine with original Deep-Head + PSQT & SCReLU NNUE"
 license = "GPL-3.0-only"
 
 [lib]

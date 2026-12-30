@@ -27,23 +27,23 @@ from sf_eval import Engine  # noqa: E402
 NET = "tools/nets/nn-6877cd24400e.nnue"
 
 # name -> (default, perturbation_scale, min, max)
-# Starting from Checkpoint 7 defaults with anti-overpruning floors/ceilings.
+# Starting from current defaults with anti-overpruning floors/ceilings.
 PARAMS = {
-    "rfp_mult":       (69,   12,  55,   180),
+    "rfp_mult":       (69,   12,  45,   180),
     "rfp_improving":  (39,   10,   0,   140),
     "razor_mult":     (451,  65, 220,   950),
     "probcut_margin": (215,  32, 110,   500),
     "qs_delta":       (195,  36,  80,   500),
-    "futility_base":  (94,   20,  60,   320),
-    "futility_mult":  (108,  16,  65,   240),
-    "lmp_base":       (348,  40, 220,   700),
-    "lmr_base":       (112,  14,  40,   160),
-    "lmr_div":        (199,  20, 145,   360),
-    "nmp_base":       (34,    4,  20,    42),
+    "futility_base":  (94,   20,  50,   320),
+    "futility_mult":  (108,  16,  55,   240),
+    "lmp_base":       (348,  40, 200,   700),
+    "lmr_base":       (112,  14,  40,   180),
+    "lmr_div":        (199,  20, 140,   360),
+    "nmp_base":       (34,    4,  20,    45),
     "nmp_eval_div":   (156,  28,  80,   420),
     "asp_delta":      (21,    4,   8,    55),
-    "corr_scale":     (86,   16,  25,   200),
-    "cut_lmr":        (2204, 220, 768, 2816),
+    "corr_scale":     (86,   16,  20,   200),
+    "cut_lmr":        (2204, 220, 768, 3072),
 }
 NAMES = list(PARAMS)
 
@@ -69,7 +69,7 @@ class WorkerPair:
         self.a.send("isready")
         self.b.send("isready")
 
-    def play_game(self, start_fen, a_is_white, nodes, max_plies):
+    def play_game(self, start_fen, a_is_white, nodes, max_plies, adjudicate=True):
         self.a.send("ucinewgame")
         self.b.send("ucinewgame")
         self.a.send("isready")
@@ -78,14 +78,39 @@ class WorkerPair:
         moves = []
         w_eng = self.a if a_is_white else self.b
         b_eng = self.b if a_is_white else self.a
+        win_w = 0
+        win_b = 0
+        draw_cnt = 0
         while not board.is_game_over(claim_draw=True) and len(moves) < max_plies:
-            eng = w_eng if board.turn == chess.WHITE else b_eng
+            turn = board.turn
+            eng = w_eng if turn == chess.WHITE else b_eng
             pos = f"position fen {start_fen}"
             if moves:
                 pos += " moves " + " ".join(moves)
             eng.send(pos)
             eng.send(f"go nodes {nodes}")
-            bm = eng.wait_bestmove()
+            last_cp = [None]
+
+            def on_info(line):
+                idx = line.find(" score ")
+                if idx == -1:
+                    return
+                parts = line[idx + 7 :].split()
+                if len(parts) < 2:
+                    return
+                if parts[0] == "cp":
+                    try:
+                        last_cp[0] = int(parts[1])
+                    except ValueError:
+                        pass
+                elif parts[0] == "mate":
+                    try:
+                        m = int(parts[1])
+                        last_cp[0] = 20000 if m > 0 else -20000
+                    except ValueError:
+                        pass
+
+            bm = eng.wait_bestmove(on_info if adjudicate else None)
             if bm is None or bm == "0000":
                 raise RuntimeError(f"no bestmove from {eng.name} at {board.fen()}")
             mv = chess.Move.from_uci(bm)
@@ -93,18 +118,41 @@ class WorkerPair:
                 raise RuntimeError(f"illegal move {bm} at {board.fen()}")
             board.push(mv)
             moves.append(bm)
+            if adjudicate and last_cp[0] is not None:
+                w_cp = last_cp[0] if turn == chess.WHITE else -last_cp[0]
+                if w_cp >= 850:
+                    win_w += 1
+                    win_b = 0
+                    draw_cnt = 0
+                    if win_w >= 4:
+                        return 1.0 if a_is_white else 0.0
+                elif w_cp <= -850:
+                    win_b += 1
+                    win_w = 0
+                    draw_cnt = 0
+                    if win_b >= 4:
+                        return 0.0 if a_is_white else 1.0
+                else:
+                    win_w = 0
+                    win_b = 0
+                    if len(moves) >= 60 and abs(w_cp) <= 12:
+                        draw_cnt += 1
+                        if draw_cnt >= 10:
+                            return 0.5
+                    else:
+                        draw_cnt = 0
         if board.is_checkmate():
             a_won = (board.turn == chess.BLACK) == a_is_white
             return 1.0 if a_won else 0.0
         return 0.5
 
-    def play_chunk(self, fens, plus_kv, minus_kv, nodes, max_plies):
+    def play_chunk(self, fens, plus_kv, minus_kv, nodes, max_plies, adjudicate=True):
         self.set_params(plus_kv, minus_kv)
         score = 0.0
         games = 0
         for fen in fens:
-            score += self.play_game(fen, True, nodes, max_plies)
-            score += self.play_game(fen, False, nodes, max_plies)
+            score += self.play_game(fen, True, nodes, max_plies, adjudicate)
+            score += self.play_game(fen, False, nodes, max_plies, adjudicate)
             games += 2
         return score, games
 
@@ -130,12 +178,14 @@ def main():
     ap.add_argument("--a0", type=float, default=1.6, help="normalized SPSA step scale")
     ap.add_argument("--c0", type=float, default=1.0, help="normalized SPSA perturbation scale")
     ap.add_argument("--seed", type=int, default=20261218)
-    ap.add_argument("--tune-scale", action="store_true", help="include screlu_scale (110..260) in SPSA")
+    ap.add_argument("--tune-scale", action="store_true", help="include screlu_scale (130..250) in SPSA")
+    ap.add_argument("--scale-init", type=int, default=160, help="initial screlu_scale when --tune-scale is set")
+    ap.add_argument("--no-adjudicate", action="store_true", help="disable score-based win/draw adjudication")
     args = ap.parse_args()
 
     params = dict(PARAMS)
     if args.tune_scale:
-        params["screlu_scale"] = (160, 14, 120, 220)
+        params["screlu_scale"] = (args.scale_init, 14, 130, 250)
     names = list(params)
 
     def fmt_kv(th):
@@ -213,6 +263,7 @@ def main():
                         minus_kv,
                         args.nodes,
                         args.max_plies,
+                        not args.no_adjudicate,
                     )
                     for i in range(args.workers)
                     if chunks[i]

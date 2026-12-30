@@ -100,8 +100,8 @@ def play_game(a_eng, b_eng, start_fen, a_is_white, nodes, max_plies, movetime=0,
 
 def worker(job):
     starts, cfg = job
-    a_eng = make_engine(cfg["a_engine"], cfg["a_params"], cfg["hash"], "A", cfg["net"])
-    b_eng = make_engine(cfg["b_engine"], cfg["b_params"], cfg["hash"], "B", cfg["net"])
+    a_eng = make_engine(cfg["a_engine"], cfg["a_params"], cfg["hash"], "A", cfg["a_net"])
+    b_eng = make_engine(cfg["b_engine"], cfg["b_params"], cfg["hash"], "B", cfg["b_net"])
     pairs, games = [], []
     try:
         for fen in starts:
@@ -141,6 +141,8 @@ def main():
     ap.add_argument("--a-params", default="")
     ap.add_argument("--b-params", default="")
     ap.add_argument("--net", default=NET)
+    ap.add_argument("--a-net", default=None, help="override EvalFile for engine A")
+    ap.add_argument("--b-net", default=None, help="override EvalFile for engine B")
     ap.add_argument("--starts", default="/tmp/sprt_starts_10k.txt")
     ap.add_argument("--pairs", type=int, default=2000, help="max opening pairs (2 games each)")
     ap.add_argument("--round-pairs", type=int, default=250)
@@ -174,6 +176,8 @@ def main():
         "a_params": args.a_params,
         "b_params": args.b_params,
         "net": args.net,
+        "a_net": args.a_net if args.a_net is not None else args.net,
+        "b_net": args.b_net if args.b_net is not None else args.net,
         "hash": args.hash,
         "nodes": args.nodes,
         "movetime": args.movetime,

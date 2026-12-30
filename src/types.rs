@@ -48,9 +48,14 @@ pub const fn piece_color(pc: u8) -> Color {
         Color::Black
     }
 }
-#[inline]
+#[inline(always)]
 pub const fn piece_type(pc: u8) -> usize {
-    (pc as usize) % 6
+    let p = pc as usize;
+    if p >= 6 {
+        p - 6
+    } else {
+        p
+    }
 }
 
 // ---------------------------------------------------------------------------

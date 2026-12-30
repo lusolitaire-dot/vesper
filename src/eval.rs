@@ -385,6 +385,7 @@ pub fn evaluate_hce(pos: &Position, p: &Params) -> i32 {
 pub enum EvalCore {
     Sf15(Arc<crate::nnue::Nnue>),
     Screlu(Arc<crate::screlu::ScreluNet>),
+    V5(Arc<crate::v5::V5Net>),
     Chromat(Arc<crate::chromatique::ChromatNet>),
     #[cfg(feature = "eval-sf18")]
     Sf18(Arc<nnue_rs::Network>),
@@ -397,6 +398,9 @@ pub enum EvalCore {
 pub fn snapshot() -> Option<EvalCore> {
     if let Some(p) = crate::patricia::snapshot() {
         return Some(EvalCore::Patricia(p));
+    }
+    if let Some(n) = crate::v5::snapshot() {
+        return Some(EvalCore::V5(n));
     }
     #[cfg(feature = "eval-sf18")]
     if let Some(n) = crate::sf18::snapshot() {
@@ -416,6 +420,9 @@ pub fn evaluate(pos: &mut Position) -> i32 {
     // M3: once a net is loaded, it replaces the handcrafted evaluation. The
     // handcrafted path stays as the fallback (and as a control for A/B matches).
     if let Some(v) = crate::patricia::try_evaluate(pos) {
+        return v;
+    }
+    if let Some(v) = crate::v5::try_evaluate(pos) {
         return v;
     }
     #[cfg(feature = "eval-sf18")]
@@ -448,6 +455,15 @@ pub fn evaluate_with_finny(
     screlu_finny: Option<&mut crate::screlu::ScreluFinny>,
 ) -> i32 {
     match net {
+        Some(EvalCore::V5(n)) => {
+            if let Some(ft) = screlu_finny {
+                let v5f = ft.v5.get_or_insert_with(|| Box::new(crate::v5::V5Finny::new()));
+                n.evaluate_with_finny(pos, v5f)
+            } else {
+                let mut tmp = crate::v5::V5Finny::new();
+                n.evaluate_with_finny(pos, &mut tmp)
+            }
+        }
         Some(EvalCore::Screlu(n)) => crate::screlu::try_evaluate_with_finny(pos, n, screlu_finny),
         Some(EvalCore::Sf15(n)) => crate::nnue::try_evaluate_with_finny(pos, n, finny),
         #[cfg(feature = "eval-sf18")]

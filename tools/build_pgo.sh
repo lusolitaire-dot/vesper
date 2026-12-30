@@ -40,15 +40,15 @@ RUSTFLAGS="-C target-cpu=native -C profile-generate=$PGO_DIR" \
 INST_BIN="$PGO_TARGET/release/vesper"
 
 echo "==> [2/4] Collecting profile data (bench + deep positions + 4T SMP)"
-INIT_CMD=""
+PGO_NETS_SPEC=""
 if [[ -n "${PGO_NET:-}" ]]; then
-    INIT_CMD="setoption name EvalFile value $PGO_NET"
+    PGO_NETS_SPEC="$PGO_NET"
 elif [[ "$FEATURES" == *"embed-screlu"* ]]; then
-    INIT_CMD=""
+    PGO_NETS_SPEC=""
 elif [[ "$FEATURES" == *"embed-net"* ]]; then
-    INIT_CMD="setoption name ChromatEval value false"
+    PGO_NETS_SPEC="__CHROMAT_OFF__"
 elif [[ -f "$ROOT/tools/nets/nn-6877cd24400e.nnue" ]]; then
-    INIT_CMD="setoption name EvalFile value $ROOT/tools/nets/nn-6877cd24400e.nnue"
+    PGO_NETS_SPEC="$ROOT/tools/nets/nn-6877cd24400e.nnue"
 fi
 
 PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
@@ -56,10 +56,24 @@ if [[ ! -x "$PYTHON" ]]; then
     PYTHON="$(command -v python3)"
 fi
 
-LLVM_PROFILE_FILE="$PGO_DIR/train_%p_%m.profraw" "$PYTHON" - "$INST_BIN" "$INIT_CMD" <<'PY'
+LLVM_PROFILE_FILE="$PGO_DIR/train_%p_%m.profraw" "$PYTHON" - "$INST_BIN" "$PGO_NETS_SPEC" <<'PY'
 import subprocess, sys
 
-bin_path, init_cmd = sys.argv[1], sys.argv[2]
+bin_path, nets_spec = sys.argv[1], sys.argv[2]
+nets = [n for n in nets_spec.split(":") if n] if nets_spec else [""]
+
+positions = [
+    ("startpos", "go depth 14"),
+    ("fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "go depth 14"),
+    ("fen 8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", "go depth 16"),
+    ("fen r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", "go depth 14"),
+    ("fen r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 3 8", "go depth 14"),
+]
+smp_positions = [
+    ("fen r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 3 8", "go movetime 800"),
+    ("fen 4rrk1/1ppq1ppp/p1np1n2/2b1p3/2B1P3/2NP1N1P/PPP1QPP1/R1B2RK1 w - - 0 10", "go movetime 800"),
+]
+
 p = subprocess.Popen(
     [bin_path],
     stdin=subprocess.PIPE,
@@ -82,32 +96,24 @@ def send(cmd, wait_prefix=None):
             break
 
 send("uci", "uciok")
-if init_cmd:
-    send(init_cmd)
 send("setoption name Hash value 64")
-send("isready", "readyok")
-send("bench", "bench nodes")
-send("ucinewgame")
-
-positions = [
-    ("startpos", "go depth 14"),
-    ("fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "go depth 14"),
-    ("fen 8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", "go depth 16"),
-    ("fen r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", "go depth 14"),
-    ("fen r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 3 8", "go depth 14"),
-]
-for pos, go in positions:
-    send(f"position {pos}")
-    send(go, "bestmove")
-
-send("setoption name Threads value 4")
-send("isready", "readyok")
-for pos, go in [
-    ("fen r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 3 8", "go movetime 800"),
-    ("fen 4rrk1/1ppq1ppp/p1np1n2/2b1p3/2B1P3/2NP1N1P/PPP1QPP1/R1B2RK1 w - - 0 10", "go movetime 800"),
-]:
-    send(f"position {pos}")
-    send(go, "bestmove")
+for net in nets:
+    if net == "__CHROMAT_OFF__":
+        send("setoption name ChromatEval value false")
+    elif net:
+        send(f"setoption name EvalFile value {net}")
+    send("setoption name Threads value 1")
+    send("isready", "readyok")
+    send("bench", "bench nodes")
+    send("ucinewgame")
+    for pos, go in positions:
+        send(f"position {pos}")
+        send(go, "bestmove")
+    send("setoption name Threads value 4")
+    send("isready", "readyok")
+    for pos, go in smp_positions:
+        send(f"position {pos}")
+        send(go, "bestmove")
 
 send("quit")
 p.wait(timeout=10)

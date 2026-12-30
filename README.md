@@ -8,7 +8,7 @@
 
 - **Authors:** lusolitaire-dot & Antigravity
 - **License:** GPL-3.0-only
-- **Latest Release:** **Vesper 1.2.1** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (x86-64 AVX-512/AVX2 + ARM64)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+34.3 Elo** over `v1.1` via timed SPRT, **40.2% / −69 Elo** vs official Stockfish 15 over 300 games), pure-Rust **Syzygy Endgame Tablebases** (`WDL` + `DTZ`), and Stockfish-grade **`tm_v3` clock management** (`+6.5 Elo` in real `4+0.04` blitz)!
+- **Latest Release:** **Vesper 1.3.0** — self-contained builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (x86-64 AVX-512/AVX2 + ARM64)**, **Android ARM64 (NEON + dotprod)**, and **macOS Apple Silicon (PGO)** with embedded **`vesper-v6-1024-deep-psqt.bin`** (`1024 → 16 → 32 → 1` Deep-Head + PSQT, 16.5 MB — 30% smaller, **+13.0 Elo** over `v1.2.1` in `2.0+0.02` blitz), full Stockfish-style ProbCut (`-12.2%` bench nodes), 128-byte cache-line-tiled NEON SDOT inference (`+24.6%` faster on `v6-1024`, `+7.1%` faster on `v3-1536`), zero-branch parallel `TT::probe` with early `key_after` prefetch, and pure-Rust **Syzygy Endgame Tablebases** (`WDL` + `DTZ`)!
 
 ---
 
@@ -47,6 +47,7 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 ### Strength
 | Matchup | Format | Result | Elo |
 |---|---|---|---:|
+| **Vesper 1.3.0 (`v6-1024 Deep+PSQT`)** vs Vesper 1.2.1 (`v3-1536`) | `1T 2.0+0.02` (400g, M6) | `207.5/400` (`51.9%`, `LLR=+1.62`) | **`+13.0`** |
 | **Vesper 1.2 (`v3-1536`)** vs Vesper 1.1 (`v3-1536` baseline) | `1T 25ms/move` (600g SPRT) | `329.5/600` (`54.9%`, `LLR=+5.07`) | **`+34.3`** |
 | **Vesper 1.2 (`v3-1536`)** vs **Official Stockfish 15** | `1T 50ms/move` (300g, M6) | `120.5/300` (`40.2%`, `28%` draws) | **`−69.2`** *(~3480–3500)* |
 | **Vesper 1.2 (`v4-600`, `HL=2048`)** vs **Official Stockfish 15** | `1T 50ms/move` (300g, M6) | `114.5/300` (`38.2%`, `27%` draws) | `−83.8` |

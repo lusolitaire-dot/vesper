@@ -6,7 +6,6 @@
 //! because the filter alone cannot catch castling out of / through check.
 
 use crate::bitboard::*;
-use crate::magics;
 use crate::position::*;
 use crate::types::*;
 
@@ -34,6 +33,11 @@ impl MoveList {
         debug_assert!(i < self.len);
         // SAFETY: all indices `< self.len` were initialized via `push`.
         unsafe { self.moves[i].assume_init() }
+    }
+    #[inline]
+    pub fn set(&mut self, i: usize, m: Move) {
+        debug_assert!(i < 256);
+        self.moves[i].write(m);
     }
     #[inline]
     pub fn swap(&mut self, a: usize, b: usize) {
@@ -65,7 +69,7 @@ impl Position {
         let occ_them = self.occ[them.idx()];
         let empty = !occ_all;
         let t = tables();
-        let m = magics::magics();
+        let m = self.magics;
 
         // ---- pawns -----------------------------------------------------
         let pawns = self.bb[piece_index(us, PAWN) as usize];
@@ -230,7 +234,7 @@ impl Position {
         let occ_them = self.occ[them.idx()];
         let empty = !occ_all;
         let t = tables();
-        let m = magics::magics();
+        let m = self.magics;
 
         // ---- pawns: promotions, captures, en passant ------------------
         let pawns = self.bb[piece_index(us, PAWN) as usize];
@@ -313,6 +317,9 @@ impl Position {
         let mut b = self.bb[piece_index(us, BISHOP) as usize];
         while b != 0 {
             let s = pop_lsb(&mut b);
+            if (t.bishop_rays[s as usize] & occ_them) == 0 {
+                continue;
+            }
             let mut a = m.bishop_attacks(s, occ_all) & occ_them;
             while a != 0 {
                 let t = pop_lsb(&mut a);
@@ -322,6 +329,9 @@ impl Position {
         let mut b = self.bb[piece_index(us, ROOK) as usize];
         while b != 0 {
             let s = pop_lsb(&mut b);
+            if (t.rook_rays[s as usize] & occ_them) == 0 {
+                continue;
+            }
             let mut a = m.rook_attacks(s, occ_all) & occ_them;
             while a != 0 {
                 let t = pop_lsb(&mut a);
@@ -331,7 +341,14 @@ impl Position {
         let mut b = self.bb[piece_index(us, QUEEN) as usize];
         while b != 0 {
             let s = pop_lsb(&mut b);
-            let mut a = m.queen_attacks(s, occ_all) & occ_them;
+            let mut a = 0u64;
+            if (t.bishop_rays[s as usize] & occ_them) != 0 {
+                a |= m.bishop_attacks(s, occ_all);
+            }
+            if (t.rook_rays[s as usize] & occ_them) != 0 {
+                a |= m.rook_attacks(s, occ_all);
+            }
+            a &= occ_them;
             while a != 0 {
                 let t = pop_lsb(&mut a);
                 ml.push(Move::new(s, t));
@@ -352,7 +369,7 @@ impl Position {
         let occ_all = self.occ[2];
         let empty = !occ_all;
         let t = tables();
-        let m = magics::magics();
+        let m = self.magics;
 
         // ---- pawns: non-promoting pushes ------------------------------
         let pawns = self.bb[piece_index(us, PAWN) as usize];
@@ -449,7 +466,7 @@ impl Position {
         let occ_us = self.occ[us.idx()];
         let ksq = self.king_sq[us.idx()];
         let t = tables();
-        let m = magics::magics();
+        let m = self.magics;
 
         // 1. King evasions: only destinations not attacked after king vacates `ksq`.
         let occ_no_king = occ_all ^ bb(ksq);
@@ -695,9 +712,9 @@ impl Position {
             }
             KNIGHT => (tabs.knight[from as usize] & bb(to)) != 0,
             KING => (tabs.king[from as usize] & bb(to)) != 0,
-            BISHOP => (magics::magics().bishop_attacks(from, occ_all) & bb(to)) != 0,
-            ROOK => (magics::magics().rook_attacks(from, occ_all) & bb(to)) != 0,
-            QUEEN => (magics::magics().queen_attacks(from, occ_all) & bb(to)) != 0,
+            BISHOP => (self.magics.bishop_attacks(from, occ_all) & bb(to)) != 0,
+            ROOK => (self.magics.rook_attacks(from, occ_all) & bb(to)) != 0,
+            QUEEN => (self.magics.queen_attacks(from, occ_all) & bb(to)) != 0,
             _ => false,
         }
     }

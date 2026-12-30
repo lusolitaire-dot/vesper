@@ -2813,18 +2813,23 @@ impl ScreluFinnyEntry {
 
 pub struct ScreluFinny {
     entries: Box<[ScreluFinnyEntry]>, // 2 * 2 * INPUT_BUCKETS = 40
+    pub v5: Option<Box<crate::v5::V5Finny>>,
 }
 
 impl ScreluFinny {
     pub fn new() -> ScreluFinny {
         ScreluFinny {
             entries: vec![ScreluFinnyEntry::empty(); 2 * 2 * INPUT_BUCKETS].into_boxed_slice(),
+            v5: None,
         }
     }
 
     pub fn clear(&mut self) {
         for e in self.entries.iter_mut() {
             e.generation = u64::MAX;
+        }
+        if let Some(v5) = self.v5.as_mut() {
+            v5.clear();
         }
     }
 }
@@ -3585,6 +3590,10 @@ pub fn load(path: &str) -> Result<(), String> {
 #[cfg(feature = "embed-screlu")]
 pub fn load_embedded() -> Result<(), String> {
     let bytes = include_bytes!(env!("VESPER_EMBED_NET"));
+    if crate::v5::is_v5_file(bytes) {
+        crate::v5::load_bytes(bytes)?;
+        return Ok(());
+    }
     let net = ScreluNet::from_bytes(bytes)?;
     *NET.write().unwrap() = Some(Arc::new(net));
     ENABLED.store(true, Ordering::Relaxed);

@@ -18,3 +18,4 @@ pub mod tt;
 pub mod tune;
 pub mod types;
 pub mod uci;
+pub mod v5;

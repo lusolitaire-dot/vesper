@@ -125,13 +125,32 @@ impl TT {
         let idx = self.index(key);
         // SAFETY: Lemire multiply-high guarantees `idx < self.buckets.len()`.
         let bucket = unsafe { self.buckets.get_unchecked(idx) };
-        for e in bucket.entries.iter() {
-            let d = e.data.load(Ordering::Relaxed);
-            if d != 0 && (e.key_xor.load(Ordering::Relaxed) ^ d) == key {
-                return Some(Entry::unpack(d));
-            }
+        // Branchless 4-slot scan: all 4 entries share a single 64B half-cache-line.
+        // Loading all 4 slots in parallel and selecting with `csel` eliminates the
+        // 8 unpredictable per-probe branches (`cbz` + `b.eq` x 4).
+        let d3 = bucket.entries[3].data.load(Ordering::Relaxed);
+        let k3 = bucket.entries[3].key_xor.load(Ordering::Relaxed);
+        let d2 = bucket.entries[2].data.load(Ordering::Relaxed);
+        let k2 = bucket.entries[2].key_xor.load(Ordering::Relaxed);
+        let d1 = bucket.entries[1].data.load(Ordering::Relaxed);
+        let k1 = bucket.entries[1].key_xor.load(Ordering::Relaxed);
+        let d0 = bucket.entries[0].data.load(Ordering::Relaxed);
+        let k0 = bucket.entries[0].key_xor.load(Ordering::Relaxed);
+
+        let m3 = ((d3 != 0) & ((k3 ^ d3) == key)) as u64;
+        let m2 = ((d2 != 0) & ((k2 ^ d2) == key)) as u64;
+        let m1 = ((d1 != 0) & ((k1 ^ d1) == key)) as u64;
+        let m0 = ((d0 != 0) & ((k0 ^ d0) == key)) as u64;
+
+        let h3 = d3 & m3.wrapping_neg();
+        let h2 = (d2 & m2.wrapping_neg()) | (h3 & m2.wrapping_sub(1));
+        let h1 = (d1 & m1.wrapping_neg()) | (h2 & m1.wrapping_sub(1));
+        let hit = (d0 & m0.wrapping_neg()) | (h1 & m0.wrapping_sub(1));
+        if hit != 0 {
+            Some(Entry::unpack(hit))
+        } else {
+            None
         }
-        None
     }
 
     #[inline]

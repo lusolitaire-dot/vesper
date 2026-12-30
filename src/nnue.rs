@@ -1317,6 +1317,9 @@ pub struct Dirty {
     pub(crate) changes: [(u8, u8, bool); 6],
     pub(crate) n: u8,
     pub(crate) king_moved: [bool; 2],
+    /// Non-zero token matching the `V5Finny` whose compact accumulator stack
+    /// currently holds the evaluated V5 accumulator for this ply (`0` = dirty).
+    pub(crate) v5_valid: u64,
 }
 
 impl Dirty {
@@ -1325,6 +1328,7 @@ impl Dirty {
             changes: [(EMPTY, 0u8, false); 6],
             n: 0,
             king_moved: [false, false],
+            v5_valid: 0,
         }
     }
 }
@@ -1410,14 +1414,41 @@ fn grow_nnue_stacks(pos: &mut Position, ply: usize) {
     pos.nnue_dirty.resize(target, Dirty::empty());
 }
 
+#[cold]
+fn grow_dirty_only(pos: &mut Position, ply: usize) {
+    let target = (ply + 16).max(136);
+    pos.nnue_dirty.resize(target, Dirty::empty());
+}
+
 /// Record the piece changes of the move that just reached the current ply.
 /// `king_moved` is the perspective whose own king moved (if any): every one of
 /// that side's features changes king bucket, so it must be refreshed in full
 /// rather than updated incrementally.
 #[inline]
 pub fn record_move(pos: &mut Position, changes: &[(u8, u8, bool)], king_moved: Option<usize>) {
-    // Check SCReLU first (Vesper's primary backend): 1 atomic load on the hot path.
-    if !crate::screlu::is_enabled() && !is_enabled() && !crate::patricia::is_enabled() {
+    // Fast V5/V6 path: invalidate `v5_valid` in the same 32-byte `Dirty` cache line
+    // without touching the 8 KB/ply `pos.nnue_stack` (eliminates write-allocate misses!).
+    if crate::v5::is_enabled() {
+        let ply = pos.history.len();
+        if pos.nnue_dirty.len() <= ply {
+            grow_dirty_only(pos, ply);
+        }
+        let d = &mut pos.nnue_dirty[ply];
+        let n = changes.len();
+        d.n = n as u8;
+        d.changes[..n].copy_from_slice(changes);
+        d.king_moved = [false, false];
+        if let Some(p) = king_moved {
+            d.king_moved[p] = true;
+        }
+        d.v5_valid = 0;
+        return;
+    }
+    // Check SCReLU next (Vesper's v3/v4 backend): 1 atomic load on the hot path.
+    if !crate::screlu::is_enabled()
+        && !is_enabled()
+        && !crate::patricia::is_enabled()
+    {
         return;
     }
     let ply = pos.history.len();
@@ -1433,6 +1464,7 @@ pub fn record_move(pos: &mut Position, changes: &[(u8, u8, bool)], king_moved: O
     if let Some(p) = king_moved {
         d.king_moved[p] = true;
     }
+    d.v5_valid = 0;
     pos.nnue_stack[ply].computed = false;
 }
 

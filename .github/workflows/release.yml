@@ -11,9 +11,9 @@ on:
         required: true
         type: string
       net_url:
-        description: 'Direct URL to SCReLU net .bin file to embed'
+        description: 'Direct URL to NNUE net .bin file to embed'
         required: false
-        default: 'https://github.com/lusolitaire-dot/vesper/releases/download/v1.1.0/vesper-v3-1536x10hm.bin'
+        default: 'https://github.com/lusolitaire-dot/vesper/releases/download/v1.3.0/vesper-v6-1024-deep-psqt.bin'
         type: string
 
 permissions:
@@ -28,30 +28,47 @@ jobs:
           - os: windows-latest
             asset: vesper-windows-x86_64-avx512.exe
             bin: target/release/vesper.exe
+            target: ""
             rustflags: -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx2,+fma,+bmi1,+bmi2,+popcnt
           - os: windows-latest
             asset: vesper-windows-x86_64-avx2.exe
             bin: target/release/vesper.exe
+            target: ""
             rustflags: -C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt
           - os: windows-latest
             asset: vesper-windows-x86_64-popcnt.exe
             bin: target/release/vesper.exe
+            target: ""
             rustflags: -C target-feature=+popcnt,+sse4.2
           - os: ubuntu-latest
             asset: vesper-linux-x86_64-avx512
             bin: target/release/vesper
+            target: ""
             rustflags: -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx2,+fma,+bmi1,+bmi2,+popcnt
           - os: ubuntu-latest
             asset: vesper-linux-x86_64-avx2
             bin: target/release/vesper
+            target: ""
             rustflags: -C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt
           - os: ubuntu-24.04-arm
             asset: vesper-linux-arm64
             bin: target/release/vesper
+            target: ""
+            rustflags: -C target-feature=+neon,+dotprod
+          - os: ubuntu-latest
+            asset: vesper-android-arm64-dotprod
+            bin: target/aarch64-linux-android/release/vesper
+            target: aarch64-linux-android
+            rustflags: -C target-feature=+neon,+dotprod
+          - os: ubuntu-latest
+            asset: vesper-android-arm64
+            bin: target/aarch64-linux-android/release/vesper
+            target: aarch64-linux-android
             rustflags: -C target-feature=+neon
           - os: macos-latest
             asset: vesper-macos-arm64
             bin: target/release/vesper
+            target: ""
             rustflags: -C target-cpu=apple-m1
     runs-on: ${{ matrix.os }}
     steps:
@@ -63,19 +80,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Download SCReLU net
+      - name: Download NNUE net
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           INPUT_NET_URL: ${{ inputs.net_url }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_NET_URL" ]; then
             curl -fL "$INPUT_NET_URL" -o net.bin
           else
-            if ! gh release download "$REF_NAME" -p "*.bin" -O net.bin; then
-              curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.1.0/vesper-v3-1536x10hm.bin" -o net.bin
+            if ! gh release download "$TAG" -p "*.bin" -O net.bin; then
+              curl -fL "https://github.com/lusolitaire-dot/vesper/releases/download/v1.3.0/vesper-v6-1024-deep-psqt.bin" -o net.bin
             fi
           fi
           ls -lh net.bin
@@ -84,12 +102,29 @@ jobs:
         shell: bash
         env:
           BASE_RUSTFLAGS: ${{ matrix.rustflags }}
+          TARGET: ${{ matrix.target }}
           VESPER_NET: ${{ github.workspace }}/net.bin
           PGO_DIR: ${{ github.workspace }}/pgo-data
           MERGED_PROFDATA: ${{ github.workspace }}/merged.profdata
           BIN: ${{ matrix.bin }}
         run: |
           set -euo pipefail
+          if [ "$TARGET" = "aarch64-linux-android" ]; then
+            rustup target add aarch64-linux-android
+            NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+            if [ -z "$NDK" ]; then
+              NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+            fi
+            NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            CC_ANDROID="$NDK_BIN/aarch64-linux-android24-clang"
+            echo "Using Android NDK linker: $CC_ANDROID"
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_ANDROID"
+            export CC_aarch64_linux_android="$CC_ANDROID"
+            export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+            RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release --target aarch64-linux-android --features embed-screlu
+            exit 0
+          fi
+
           CAN_RUN=1
           if [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
             if [ -f /proc/cpuinfo ] && ! grep -qw avx512bw /proc/cpuinfo; then
@@ -180,9 +215,13 @@ jobs:
         shell: bash
         env:
           BASE_RUSTFLAGS: ${{ matrix.rustflags }}
+          TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
         run: |
-          if [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
+          if [ -n "$TARGET" ]; then
+            file "$BIN"
+            ls -lh "$BIN"
+          elif [[ "$BASE_RUSTFLAGS" == *"avx512"* ]]; then
             if [ -f /proc/cpuinfo ] && ! grep -qw avx512bw /proc/cpuinfo; then
               echo "Skipping AVX-512 smoke test on non-AVX-512BW runner."
               exit 0
@@ -200,8 +239,12 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
           ASSET: ${{ matrix.asset }}
           BIN: ${{ matrix.bin }}
+          RUNNER_OS: ${{ runner.os }}
         run: |
           cp "$BIN" "$ASSET"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            codesign --force --sign - "$ASSET"
+          fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "Vesper $TAG" --generate-notes || true
           fi

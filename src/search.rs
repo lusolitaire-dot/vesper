@@ -47,14 +47,12 @@ pub fn set_high_qos() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_high_qos() {}
 
-#[repr(C, align(16))]
+#[repr(C, align(8))]
 #[derive(Copy, Clone)]
-struct QuietEntry {
-    sc: i32,
+struct QuietData {
     qh: i32,
     tb: i16,
     mv: Move,
-    _pad: u32,
 }
 
 #[derive(Copy, Clone)]
@@ -80,8 +78,10 @@ struct MovePicker {
     good_i: usize,
     bad_lo: usize,
     bad_i: usize,
-    /// Quiet buffer (max legal moves in any chess position is 218).
-    quiets: [std::mem::MaybeUninit<QuietEntry>; 218],
+    /// Split quiet buffers (max legal moves in any chess position is 218):
+    /// contiguous `i32` scores (`4x` denser cache lines for selection scan) + 8-byte payload.
+    quiet_sc: [std::mem::MaybeUninit<i32>; 218],
+    quiet_data: [std::mem::MaybeUninit<QuietData>; 218],
     quiets_n: usize,
     quiets_i: usize,
     killer_idx: usize,
@@ -155,7 +155,8 @@ impl MovePicker {
             good_i: 0,
             bad_lo: 96,
             bad_i: 96,
-            quiets: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            quiet_sc: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            quiet_data: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             quiets_n: 0,
             quiets_i: 0,
             killer_idx: 0,
@@ -193,8 +194,10 @@ impl MovePicker {
                 }
             }
             let ptr = arr.as_mut_ptr();
-            std::ptr::swap(ptr.add(start), ptr.add(bi));
-            let e = *(*ptr.add(start)).assume_init_ref();
+            let e = *(*ptr.add(bi)).assume_init_ref();
+            if bi != start {
+                *ptr.add(bi) = std::ptr::read(ptr.add(start));
+            }
             (e.1, e.2)
         }
     }
@@ -217,31 +220,91 @@ impl MovePicker {
                 }
             }
             let ptr = arr.as_mut_ptr();
-            std::ptr::swap(ptr.add(start), ptr.add(bi));
-            (*ptr.add(start)).assume_init_ref().1
+            let mv = (*ptr.add(bi)).assume_init_ref().1;
+            if bi != start {
+                *ptr.add(bi) = std::ptr::read(ptr.add(start));
+            }
+            mv
         }
     }
 
     #[inline]
     fn pick_best_quiet(
-        arr: &mut [std::mem::MaybeUninit<QuietEntry>],
+        sc_arr: &mut [std::mem::MaybeUninit<i32>],
+        data_arr: &mut [std::mem::MaybeUninit<QuietData>],
         start: usize,
         end: usize,
-    ) -> QuietEntry {
-        debug_assert!(start < end && end <= arr.len());
+    ) -> QuietData {
+        debug_assert!(start < end && end <= sc_arr.len());
         unsafe {
-            let mut bi = start;
-            let mut bs = arr.get_unchecked(start).assume_init_ref().sc;
-            for j in (start + 1)..end {
-                let s = arr.get_unchecked(j).assume_init_ref().sc;
-                if s > bs {
-                    bs = s;
-                    bi = j;
+            let sc_ptr = sc_arr.as_mut_ptr() as *mut i32;
+            let bi = {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let len = end - start;
+                    if len >= 12 {
+                        use std::arch::aarch64::*;
+                        let p = sc_ptr.add(start);
+                        let mut v0 = vld1q_s32(p);
+                        let mut v1 = vld1q_s32(p.add(4));
+                        let mut k = 8usize;
+                        while k + 7 < len {
+                            v0 = vmaxq_s32(v0, vld1q_s32(p.add(k)));
+                            v1 = vmaxq_s32(v1, vld1q_s32(p.add(k + 4)));
+                            k += 8;
+                        }
+                        if k + 3 < len {
+                            v0 = vmaxq_s32(v0, vld1q_s32(p.add(k)));
+                            k += 4;
+                        }
+                        let mut bs = vmaxvq_s32(vmaxq_s32(v0, v1));
+                        while k < len {
+                            let s = *p.add(k);
+                            if s > bs {
+                                bs = s;
+                            }
+                            k += 1;
+                        }
+                        // Find first index matching `bs` (100% bit-exact tie-breaking).
+                        let mut j = 0usize;
+                        while *p.add(j) != bs {
+                            j += 1;
+                        }
+                        start + j
+                    } else {
+                        let mut bi = start;
+                        let mut bs = *sc_ptr.add(start);
+                        for j in (start + 1)..end {
+                            let s = *sc_ptr.add(j);
+                            if s > bs {
+                                bs = s;
+                                bi = j;
+                            }
+                        }
+                        bi
+                    }
                 }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let mut bi = start;
+                    let mut bs = *sc_ptr.add(start);
+                    for j in (start + 1)..end {
+                        let s = *sc_ptr.add(j);
+                        if s > bs {
+                            bs = s;
+                            bi = j;
+                        }
+                    }
+                    bi
+                }
+            };
+            let dp = data_arr.as_mut_ptr();
+            let e = *(*dp.add(bi)).assume_init_ref();
+            if bi != start {
+                *sc_ptr.add(bi) = *sc_ptr.add(start);
+                *dp.add(bi) = std::ptr::read(dp.add(start));
             }
-            let ptr = arr.as_mut_ptr();
-            std::ptr::swap(ptr.add(start), ptr.add(bi));
-            *(*ptr.add(start)).assume_init_ref()
+            e
         }
     }
 
@@ -255,8 +318,62 @@ impl MovePicker {
         skip: &[Move],
         boost_killers: bool,
     ) {
+        static ZERO_CH: [[i16; 64]; 6] = [[0; 64]; 6];
         if qml.len == 0 {
             return;
+        }
+        let c = pos.stm.idx();
+        let pawn_slice = &searcher.pawn_hist[(pos.pawn_key as usize) & 511];
+        let t1 = if ply >= 1 && searcher.move_stack[ply - 1].0 < 6 {
+            let (pp, pt) = searcher.move_stack[ply - 1];
+            &searcher.cont_hist[pp][pt]
+        } else {
+            &ZERO_CH
+        };
+        let t2 = if ply >= 2 && searcher.move_stack[ply - 2].0 < 6 {
+            let (pp, pt) = searcher.move_stack[ply - 2];
+            &searcher.cont2_hist[pp][pt]
+        } else {
+            &ZERO_CH
+        };
+        let t3 = if ply >= 3 && searcher.move_stack[ply - 3].0 < 6 {
+            let (pp, pt) = searcher.move_stack[ply - 3];
+            &searcher.cont3_hist[pp][pt]
+        } else {
+            &ZERO_CH
+        };
+        let t4 = if ply >= 4 && searcher.move_stack[ply - 4].0 < 6 {
+            let (pp, pt) = searcher.move_stack[ply - 4];
+            &searcher.cont4_hist[pp][pt]
+        } else {
+            &ZERO_CH
+        };
+        let t6 = if ply >= 6 && searcher.move_stack[ply - 6].0 < 6 {
+            let (pp, pt) = searcher.move_stack[ply - 6];
+            &searcher.cont6_hist[pp][pt]
+        } else {
+            &ZERO_CH
+        };
+        // Prefetch cold 768-byte history slices BEFORE computing opponent_threats()
+        // so L2/SLC misses overlap with threat bitboard generation!
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            for p in [
+                pawn_slice.as_ptr() as *const u8,
+                t1.as_ptr() as *const u8,
+                t2.as_ptr() as *const u8,
+                t3.as_ptr() as *const u8,
+                t4.as_ptr() as *const u8,
+                t6.as_ptr() as *const u8,
+            ] {
+                std::arch::asm!(
+                    "prfm pldl1keep, [{p}]",
+                    "prfm pldl1keep, [{p}, #128]",
+                    "prfm pldl1keep, [{p}, #256]",
+                    p = in(reg) p,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
         }
         let threats = self.get_threats(pos);
         let all_thr = threats.2;
@@ -265,62 +382,37 @@ impl MovePicker {
         } else {
             None
         };
-        let c = pos.stm.idx();
-        let pawn_slice = &searcher.pawn_hist[(pos.pawn_key as usize) & 511];
-        let ch1 = if ply >= 1 {
-            let (pp, pt) = searcher.move_stack[ply - 1];
-            if pp < 6 { Some(&searcher.cont_hist[pp][pt]) } else { None }
-        } else { None };
-        let ch2 = if ply >= 2 {
-            let (pp, pt) = searcher.move_stack[ply - 2];
-            if pp < 6 { Some(&searcher.cont2_hist[pp][pt]) } else { None }
-        } else { None };
-        let ch3 = if ply >= 3 {
-            let (pp, pt) = searcher.move_stack[ply - 3];
-            if pp < 6 { Some(&searcher.cont3_hist[pp][pt]) } else { None }
-        } else { None };
-        let ch4 = if ply >= 4 {
-            let (pp, pt) = searcher.move_stack[ply - 4];
-            if pp < 6 { Some(&searcher.cont4_hist[pp][pt]) } else { None }
-        } else { None };
-        let ch6 = if ply >= 6 {
-            let (pp, pt) = searcher.move_stack[ply - 6];
-            if pp < 6 { Some(&searcher.cont6_hist[pp][pt]) } else { None }
-        } else { None };
         let sk0 = searcher.killers[ply][0];
         let sk1 = searcher.killers[ply][1];
+        let skip0 = if !skip.is_empty() { skip[0] } else { Move::NULL };
+        let skip1 = if skip.len() > 1 { skip[1] } else { Move::NULL };
+        let skip2 = if skip.len() > 2 { skip[2] } else { Move::NULL };
+        let tt_m = self.tt_move;
+        let excl = self.excluded;
+        let max_q = self.quiet_sc.len();
+        let mut qn = self.quiets_n;
         for i in 0..qml.len {
             let m = qml.get(i);
-            if m == self.tt_move || m == self.excluded || skip.contains(&m) {
+            if m == tt_m || m == excl || m == skip0 || m == skip1 || m == skip2 {
                 continue;
             }
-            if self.quiets_n >= self.quiets.len() {
+            if qn >= max_q {
                 break;
             }
             let from = m.from() as usize;
             let to = m.to() as usize;
-            let mut qh = searcher.history[hist_idx(c, from, to, all_thr)] as i32;
+            let mut qh = unsafe { *searcher.history.get_unchecked(hist_idx(c, from, to, all_thr)) } as i32;
             let pc = pos.board[from];
             let mut tb = 0i32;
             let mut sc = 1_000_000;
             if pc != EMPTY {
                 let pt = piece_type(pc);
                 qh += (pawn_slice[pt][to] as i32) / 2;
-                if let Some(t1) = ch1 {
-                    qh += t1[pt][to] as i32;
-                }
-                if let Some(t2) = ch2 {
-                    qh += (t2[pt][to] as i32) * 345 / 511;
-                }
-                if let Some(t3) = ch3 {
-                    qh += (t3[pt][to] as i32) * 151 / 511;
-                }
-                if let Some(t4) = ch4 {
-                    qh += (t4[pt][to] as i32) * 257 / 511;
-                }
-                if let Some(t6) = ch6 {
-                    qh += (t6[pt][to] as i32) * 203 / 511;
-                }
+                qh += t1[pt][to] as i32;
+                qh += (t2[pt][to] as i32) * 345 / 511;
+                qh += (t3[pt][to] as i32) * 151 / 511;
+                qh += (t4[pt][to] as i32) * 257 / 511;
+                qh += (t6[pt][to] as i32) * 203 / 511;
                 tb = threat_bonus(pt, m.from(), m.to(), threats);
                 sc += qh + tb;
                 if (crate::bitboard::bb(m.to()) & checks[pt]) != 0 && tb >= 0 {
@@ -339,15 +431,15 @@ impl MovePicker {
             if let Some(ref ctx) = pol_ctx {
                 sc += ctx.bonus(pos, m, searcher.params.pol_scale);
             }
-            self.quiets[self.quiets_n].write(QuietEntry {
-                sc,
+            self.quiet_sc[qn].write(sc);
+            self.quiet_data[qn].write(QuietData {
                 qh,
                 tb: tb as i16,
                 mv: m,
-                _pad: 0,
             });
-            self.quiets_n += 1;
+            qn += 1;
         }
+        self.quiets_n = qn;
     }
 
     fn next(
@@ -378,14 +470,16 @@ impl MovePicker {
 
         if self.stage == 1 {
             self.stage = 2;
+            let mut ml = MoveList::new();
             if self.in_check {
                 // Dedicated check-evasion generation: only ~2-8 candidate moves instead
-                // of generating all ~35 pseudo-legal captures + quiets.
-                let mut ev_ml = MoveList::new();
-                pos.generate_evasions(&mut ev_ml);
-                let mut qml = MoveList::new();
-                for i in 0..ev_ml.len {
-                    let m = ev_ml.get(i);
+                // of generating all ~35 pseudo-legal captures + quiets. Quiet evasions
+                // are compacted back into `ml` in-place so `MovePicker::next` needs only
+                // one `MoveList` on its stack.
+                pos.generate_evasions(&mut ml);
+                let mut q_len = 0usize;
+                for i in 0..ml.len {
+                    let m = ml.get(i);
                     if m == self.tt_move || m == self.excluded {
                         continue;
                     }
@@ -402,16 +496,17 @@ impl MovePicker {
                             self.caps[self.bad_lo].write((sc, m, true));
                         }
                     } else {
-                        qml.push(m);
+                        ml.set(q_len, m);
+                        q_len += 1;
                     }
                 }
+                ml.len = q_len;
                 self.bad_i = self.bad_lo;
-                self.score_quiet_list(searcher, pos, ply, &qml, checks, &[], true);
+                self.score_quiet_list(searcher, pos, ply, &ml, checks, &[], true);
             } else {
-                let mut cap_ml = MoveList::new();
-                pos.generate_captures(&mut cap_ml);
-                for i in 0..cap_ml.len {
-                    let m = cap_ml.get(i);
+                pos.generate_captures(&mut ml);
+                for i in 0..ml.len {
+                    let m = ml.get(i);
                     if m == self.tt_move || m == self.excluded {
                         continue;
                     }
@@ -495,7 +590,7 @@ impl MovePicker {
 
         if self.stage == 5 {
             if !self.skip_quiets && self.quiets_i < self.quiets_n {
-                let e = Self::pick_best_quiet(&mut self.quiets, self.quiets_i, self.quiets_n);
+                let e = Self::pick_best_quiet(&mut self.quiet_sc, &mut self.quiet_data, self.quiets_i, self.quiets_n);
                 self.quiets_i += 1;
                 return Some(PickedMove {
                     mv: e.mv,
@@ -646,7 +741,7 @@ pub struct SearchParams {
     pub rfp_avg: i32,        // RFP returns (eval+beta)/2 instead of eval-margin
     pub singular_bound: i32, // 1 = EXACT entries qualify for singular
     pub sing_cap: i32,       // 1 = at most one singular extension per line
-    pub probcut_sf: i32,     // 1 = SF-style ProbCut (all captures, depth-4)
+    pub probcut_sf: i32,     // 2 = full SF ProbCut (qsearch pre-check + depth-4 + TT store)
     pub qs_queen: i32,       // 1 = queen promotions only in qsearch
     pub premake_prune: i32,   // 2 = prune before make_move (clone check)
     pub tm_v2: i32,           // 1 = SF-style optimum/maximum time pacing
@@ -688,7 +783,7 @@ impl Default for SearchParams {
             rfp_avg: 0,
             singular_bound: 0,
             sing_cap: 0,
-            probcut_sf: 0,
+            probcut_sf: 2,
             qs_queen: 0,
             premake_prune: 0,
             tm_v2: 2,
@@ -843,9 +938,13 @@ pub struct Searcher {
     pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
     /// Split per-colour non-pawn correction history: [stm][piece_colour][hash].
     nonpawn_corr: Box<[[[i16; CORR_SIZE]; 2]; 2]>,
-    /// 1-ply and 2-ply continuation correction history: [stm][prev_piece][prev_to].
+    /// Minor-piece + king (N, B, K) and major-piece + king (R, Q, K) correction histories.
+    minor_corr: Box<[[i16; CORR_SIZE]; 2]>,
+    major_corr: Box<[[i16; CORR_SIZE]; 2]>,
+    /// 1-ply, 2-ply, and 2D (prev2 -> prev1) continuation correction history.
     cont_corr: Box<[[[i16; 64]; 6]; 2]>,
     cont2_corr: Box<[[[i16; 64]; 6]; 2]>,
+    cont_2d_corr: Box<[[[[i16; 64]; 6]; 64]; 6]>,
     /// Opponent-move stack for continuation indexing: (piece, to) per ply.
     move_stack: [(usize, usize); MAX_PLY],
     eval_stack: [i32; MAX_PLY],
@@ -878,8 +977,9 @@ pub struct Searcher {
     /// Best fully-searched root move of the current (possibly unfinished)
     /// iteration; salvaged when a stop interrupts iterative deepening.
     root_partial_best: Move,
-    /// Previous search score from our last move in this game (for Stockfish falling-eval TM).
+    /// Previous search score & STM from our last move in this game (for Stockfish falling-eval TM).
     last_game_score: i32,
+    last_game_stm: Option<Color>,
     /// Last completed iteration result (used for Lazy SMP best-thread voting).
     best_move: Move,
     best_score: i32,
@@ -920,8 +1020,11 @@ impl Searcher {
             pawn_hist: Box::new([[[0; 64]; 6]; 512]),
             pawn_corr: Box::new([[0; CORR_SIZE]; 2]),
             nonpawn_corr: Box::new([[[0; CORR_SIZE]; 2]; 2]),
+            minor_corr: Box::new([[0; CORR_SIZE]; 2]),
+            major_corr: Box::new([[0; CORR_SIZE]; 2]),
             cont_corr: Box::new([[[0; 64]; 6]; 2]),
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
+            cont_2d_corr: Box::new([[[[0; 64]; 6]; 64]; 6]),
             move_stack: [(6, 0); MAX_PLY],
             eval_stack: [INF; MAX_PLY],
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
@@ -947,6 +1050,7 @@ impl Searcher {
             root_nodes: Box::new([0; 4096]),
             root_partial_best: Move::NULL,
             last_game_score: INF,
+            last_game_stm: None,
             best_move: Move::NULL,
             best_score: -INF,
             best_pv: Vec::new(),
@@ -986,8 +1090,11 @@ impl Searcher {
             pawn_hist: Box::new([[[0; 64]; 6]; 512]),
             pawn_corr: Box::new([[0; CORR_SIZE]; 2]),
             nonpawn_corr: Box::new([[[0; CORR_SIZE]; 2]; 2]),
+            minor_corr: Box::new([[0; CORR_SIZE]; 2]),
+            major_corr: Box::new([[0; CORR_SIZE]; 2]),
             cont_corr: Box::new([[[0; 64]; 6]; 2]),
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
+            cont_2d_corr: Box::new([[[[0; 64]; 6]; 64]; 6]),
             move_stack: [(6, 0); MAX_PLY],
             eval_stack: [INF; MAX_PLY],
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
@@ -1013,6 +1120,7 @@ impl Searcher {
             root_nodes: Box::new([0; 4096]),
             root_partial_best: Move::NULL,
             last_game_score: INF,
+            last_game_stm: None,
             best_move: Move::NULL,
             best_score: -INF,
             best_pv: Vec::new(),
@@ -1054,10 +1162,14 @@ impl Searcher {
         self.pawn_hist = Box::new([[[0; 64]; 6]; 512]);
         self.pawn_corr = Box::new([[0; CORR_SIZE]; 2]);
         self.nonpawn_corr = Box::new([[[0; CORR_SIZE]; 2]; 2]);
+        self.minor_corr = Box::new([[0; CORR_SIZE]; 2]);
+        self.major_corr = Box::new([[0; CORR_SIZE]; 2]);
         self.cont_corr = Box::new([[[0; 64]; 6]; 2]);
         self.cont2_corr = Box::new([[[0; 64]; 6]; 2]);
+        self.cont_2d_corr = Box::new([[[[0; 64]; 6]; 64]; 6]);
         self.killers = [[Move::NULL; 2]; MAX_PLY];
         self.last_game_score = INF;
+        self.last_game_stm = None;
         self.params.fill_lmr_table(&mut self.lmr_table);
         self.finny.clear();
         self.screlu_finny.clear();
@@ -1278,11 +1390,13 @@ impl Searcher {
     fn score_capture(&self, pos: &Position, m: Move) -> (i32, bool) {
         let from = m.from();
         let to = m.to();
-        let see_ok = pos.see_ge(m, 0);
         if m.is_promo() {
+            let see_ok = pos.see_ge(m, 0);
             let base = if see_ok { 8_000_000 } else { 1_000_000 };
             return (base + eval::MG_VALUE[m.promo_pt()], see_ok);
         }
+        let ch_raw = self.capture_history(pos, m);
+        let see_ok = pos.see_ge(m, 0);
         let victim = if m.is_ep() {
             PAWN
         } else {
@@ -1290,7 +1404,7 @@ impl Searcher {
         };
         let attacker = piece_type(pos.board[from as usize]);
         let mvv_lva = 100 * eval::MG_VALUE[victim] - eval::MG_VALUE[attacker];
-        let ch = self.capture_history(pos, m) / 16;
+        let ch = ch_raw / 16;
         let sc = if see_ok {
             7_000_000 + mvv_lva + ch
         } else {
@@ -1503,20 +1617,21 @@ impl Searcher {
         tried: &[Move],
     ) {
         let bonus = (depth * depth * 16).clamp(16, 2048);
+        let malus = bonus / 2;
         self.update_one_capture(pos, best_move, bonus);
         if self.params.cap_malus != 0 {
             for &cm in tried {
                 if cm != best_move {
-                    self.update_one_capture(pos, cm, -bonus / 2);
+                    self.update_one_capture(pos, cm, -malus);
                 }
             }
         }
     }
 
     fn penalize_captures(&mut self, pos: &Position, tried: &[Move], depth: i32) {
-        let bonus = (depth * depth * 16).clamp(16, 2048);
+        let malus = (depth * depth * 16).clamp(16, 2048) / 2;
         for &cm in tried {
-            self.update_one_capture(pos, cm, -bonus / 2);
+            self.update_one_capture(pos, cm, -malus);
         }
     }
 
@@ -1544,7 +1659,9 @@ impl Searcher {
         let pc = self.pawn_corr[c][(pos.pawn_key as usize) & CORR_MASK] as i32;
         let ncw = self.nonpawn_corr[c][0][(pos.nonpawn_key[0] as usize) & CORR_MASK] as i32;
         let ncb = self.nonpawn_corr[c][1][(pos.nonpawn_key[1] as usize) & CORR_MASK] as i32;
-        let corr = (pc * 100 + (ncw + ncb) * 75) / (256 * 100);
+        let mic = self.minor_corr[c][(pos.minor_key as usize) & CORR_MASK] as i32;
+        let mac = self.major_corr[c][(pos.major_key as usize) & CORR_MASK] as i32;
+        let corr = (pc * 100 + (ncw + ncb) * 75 + mic * 60 + mac * 55) / (256 * 100);
         (raw + corr * self.params.corr_scale / 100).clamp(-TB_WIN_IN_MAX + 1, TB_WIN_IN_MAX - 1)
     }
 
@@ -1554,27 +1671,26 @@ impl Searcher {
         let pc = self.pawn_corr[c][(pos.pawn_key as usize) & CORR_MASK] as i32;
         let ncw = self.nonpawn_corr[c][0][(pos.nonpawn_key[0] as usize) & CORR_MASK] as i32;
         let ncb = self.nonpawn_corr[c][1][(pos.nonpawn_key[1] as usize) & CORR_MASK] as i32;
-        let cc1 = if ply >= 1 {
-            let (pp, pt) = self.move_stack[ply - 1];
-            if pp < 6 {
-                self.cont_corr[c][pp][pt] as i32
-            } else {
-                0
+        let mic = self.minor_corr[c][(pos.minor_key as usize) & CORR_MASK] as i32;
+        let mac = self.major_corr[c][(pos.major_key as usize) & CORR_MASK] as i32;
+        let mut cc1 = 0i32;
+        let mut cc2 = 0i32;
+        let mut cc2d = 0i32;
+        if ply >= 1 {
+            let (p1, t1) = self.move_stack[ply - 1];
+            if p1 < 6 {
+                cc1 = self.cont_corr[c][p1][t1] as i32;
+                if ply >= 2 {
+                    let (p2, t2) = self.move_stack[ply - 2];
+                    if p2 < 6 {
+                        cc2 = self.cont2_corr[c][p2][t2] as i32;
+                        cc2d = self.cont_2d_corr[p2][t2][p1][t1] as i32;
+                    }
+                }
             }
-        } else {
-            0
-        };
-        let cc2 = if ply >= 2 {
-            let (pp, pt) = self.move_stack[ply - 2];
-            if pp < 6 {
-                self.cont2_corr[c][pp][pt] as i32
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let corr = (pc * 100 + (ncw + ncb) * 75 + cc1 * 50 + cc2 * 40) / (256 * 100);
+        }
+        let corr = (pc * 100 + (ncw + ncb) * 75 + mic * 60 + mac * 55 + cc1 * 45 + cc2 * 35 + cc2d * 65)
+            / (256 * 100);
         (raw + corr * self.params.corr_scale / 100).clamp(-TB_WIN_IN_MAX + 1, TB_WIN_IN_MAX - 1)
     }
 
@@ -1699,9 +1815,9 @@ impl Searcher {
                         )
                     });
                     if pos.is_legal_fast(tt_move, pinned, in_check) {
+                        self.tt.prefetch(pos.key_after(tt_move));
                         let child_ic = pos.gives_check_fast(tt_move, &csq, dc_cands);
                         pos.make_move(tt_move);
-                        self.tt.prefetch(pos.zobrist);
                         legal += 1;
                         let score = -self.qsearch(pos, -beta, -alpha, ply + 1, child_ic);
                         pos.unmake_move(tt_move);
@@ -1731,112 +1847,143 @@ impl Searcher {
             }
         }
 
-        let mut ml = MoveList::new();
-        if in_check {
-            pos.generate_evasions(&mut ml);
-        } else {
-            pos.generate_captures(&mut ml);
-        }
-
-        // SAFETY: An uninitialized `[MaybeUninit<i32>; 256]` is valid.
-        let mut scores: [std::mem::MaybeUninit<i32>; 256] =
-            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
-        for i in 0..ml.len {
-            let m = ml.get(i);
-            let sc = if m == tt_move && tt_move != Move::NULL {
-                10_000_000
-            } else if m.is_ep() {
-                7_000_000 + 100 * eval::MG_VALUE[PAWN] - eval::MG_VALUE[PAWN]
+        // Fast exact delta pre-exit: when not in check and no promotion or ep is possible,
+        // if even capturing the highest-value opponent piece still fails delta pruning,
+        // skip generate_captures, scoring, and selection sort completely!
+        let mut skip_movegen = false;
+        if !in_check && pos.ep.is_none() {
+            let promo_rank = if pos.stm == Color::White {
+                crate::bitboard::RANK_7
             } else {
-                let pc = pos.board[m.to() as usize];
-                if pc == EMPTY {
-                    if m.is_promo() {
-                        8_000_000 + eval::MG_VALUE[m.promo_pt()]
-                    } else {
-                        0
-                    }
-                } else {
-                    let attacker = piece_type(pos.board[m.from() as usize]);
-                    7_000_000 + 100 * eval::MG_VALUE[piece_type(pc)] - eval::MG_VALUE[attacker]
-                }
+                crate::bitboard::RANK_2
             };
-            scores[i].write(sc);
+            if (pos.bb[piece_index(pos.stm, PAWN) as usize] & promo_rank) == 0 {
+                let them = pos.stm.flip();
+                let max_victim = if pos.bb[piece_index(them, QUEEN) as usize] != 0 {
+                    eval::MG_VALUE[QUEEN]
+                } else if pos.bb[piece_index(them, ROOK) as usize] != 0 {
+                    eval::MG_VALUE[ROOK]
+                } else if pos.bb[piece_index(them, BISHOP) as usize] != 0 {
+                    eval::MG_VALUE[BISHOP]
+                } else if pos.bb[piece_index(them, KNIGHT) as usize] != 0 {
+                    eval::MG_VALUE[KNIGHT]
+                } else if pos.bb[piece_index(them, PAWN) as usize] != 0 {
+                    eval::MG_VALUE[PAWN]
+                } else {
+                    0
+                };
+                if stand_pat + max_victim + self.params.qs_delta < alpha {
+                    skip_movegen = true;
+                }
+            }
         }
 
-        for i in 0..ml.len {
-            let mut bi = i;
-            // SAFETY: indices `0..ml.len` were initialized in the scoring loop.
-            let mut bs = unsafe { scores.get_unchecked(i).assume_init() };
-            for j in i + 1..ml.len {
-                let sj = unsafe { scores.get_unchecked(j).assume_init() };
-                if sj > bs {
-                    bs = sj;
-                    bi = j;
-                }
-            }
-            ml.swap(i, bi);
-            unsafe {
-                let sp = scores.as_mut_ptr();
-                std::ptr::swap(sp.add(i), sp.add(bi));
-            }
-            let m = ml.get(i);
-            if m == tried_tt && tried_tt != Move::NULL {
-                continue;
+        if !skip_movegen {
+            let mut ml = MoveList::new();
+            if in_check {
+                pos.generate_evasions(&mut ml);
+            } else {
+                pos.generate_captures(&mut ml);
             }
 
-            // Delta pruning first (cheap): if standing pat plus the victim value
-            // (plus a margin) cannot reach alpha, skip expensive SEE+search.
-            let is_tactical = bs >= 7_000_000;
-            if !in_check && !is_tactical {
-                continue;
+            // Compact `scores: [i32; 256]` alongside `ml` saves 1 KB of stack frame
+            // (eliminating the qsearch stack probe) while preserving bit-exact move order.
+            let mut scores: [std::mem::MaybeUninit<i32>; 256] =
+                unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let n_scored = ml.len;
+            let qs_queen = self.params.qs_queen != 0;
+            let qs_delta = self.params.qs_delta;
+            for i in 0..n_scored {
+                let m = ml.get(i);
+                let sc = if m == tt_move && tt_move != Move::NULL {
+                    10_000_000
+                } else if m.is_ep() {
+                    7_000_000 + 100 * eval::MG_VALUE[PAWN] - eval::MG_VALUE[PAWN]
+                } else {
+                    let pc = pos.board[m.to() as usize];
+                    if pc == EMPTY {
+                        if m.is_promo() {
+                            8_000_000 + eval::MG_VALUE[m.promo_pt()]
+                        } else {
+                            0
+                        }
+                    } else {
+                        let attacker = piece_type(pos.board[m.from() as usize]);
+                        7_000_000 + 100 * eval::MG_VALUE[piece_type(pc)] - eval::MG_VALUE[attacker]
+                    }
+                };
+                scores[i].write(sc);
             }
-            if !in_check && self.params.qs_queen != 0 && m.is_promo() && m.promo_pt() != QUEEN {
-                continue;
-            }
-            if !in_check && !m.is_ep() && !m.is_promo() {
-                let pc = pos.board[m.to() as usize];
-                if pc != EMPTY {
-                    let victim = eval::MG_VALUE[piece_type(pc)];
-                    if stand_pat + victim + self.params.qs_delta < alpha {
+
+            let sp = scores.as_mut_ptr() as *mut i32;
+            for i in 0..n_scored {
+                let mut bi = i;
+                let mut bs = unsafe { *sp.add(i) };
+                for j in i + 1..n_scored {
+                    let sj = unsafe { *sp.add(j) };
+                    if sj > bs {
+                        bs = sj;
+                        bi = j;
+                    }
+                }
+                let m = ml.get(bi);
+                if bi != i {
+                    unsafe {
+                        *sp.add(bi) = *sp.add(i);
+                    }
+                    ml.set(bi, ml.get(i));
+                }
+                if m == tried_tt && tried_tt != Move::NULL {
+                    continue;
+                }
+                if !in_check && bs < 7_000_000 {
+                    continue;
+                }
+                if !in_check && qs_queen && m.is_promo() && m.promo_pt() != QUEEN {
+                    continue;
+                }
+                if !in_check && !m.is_ep() && !m.is_promo() {
+                    let pc = pos.board[m.to() as usize];
+                    if pc != EMPTY && stand_pat + eval::MG_VALUE[piece_type(pc)] + qs_delta < alpha {
                         continue;
                     }
                 }
-            }
-            // Any capture with a negative SEE is skipped; quiet moves only
-            // matter when we are in check.
-            if !in_check && !pos.see_ge(m, 0) {
-                continue;
-            }
+                // Any capture with a negative SEE is skipped; quiet moves only
+                // matter when we are in check.
+                if !in_check && !pos.see_ge(m, 0) {
+                    continue;
+                }
 
-            let (pinned, dc_cands, csq) = *leg_ctx.get_or_insert_with(|| {
-                let us_occ = pos.occ[pos.stm.idx()];
-                (
-                    pos.blockers_for_king(pos.stm) & us_occ,
-                    pos.blockers_for_king(pos.stm.flip()) & us_occ,
-                    pos.check_squares(),
-                )
-            });
-            if !pos.is_legal_fast(m, pinned, in_check) {
-                continue;
-            }
-            let child_ic = pos.gives_check_fast(m, &csq, dc_cands);
-            pos.make_move(m);
-            self.tt.prefetch(pos.zobrist);
-            legal += 1;
+                let (pinned, dc_cands, csq) = *leg_ctx.get_or_insert_with(|| {
+                    let us_occ = pos.occ[pos.stm.idx()];
+                    (
+                        pos.blockers_for_king(pos.stm) & us_occ,
+                        pos.blockers_for_king(pos.stm.flip()) & us_occ,
+                        pos.check_squares(),
+                    )
+                });
+                self.tt.prefetch(pos.key_after(m));
+                if !pos.is_legal_fast(m, pinned, in_check) {
+                    continue;
+                }
+                let child_ic = pos.gives_check_fast(m, &csq, dc_cands);
+                pos.make_move(m);
+                legal += 1;
 
-            let score = -self.qsearch(pos, -beta, -alpha, ply + 1, child_ic);
-            pos.unmake_move(m);
-            if self.stopped {
-                return 0;
-            }
+                let score = -self.qsearch(pos, -beta, -alpha, ply + 1, child_ic);
+                pos.unmake_move(m);
+                if self.stopped {
+                    return 0;
+                }
 
-            if score > best {
-                best = score;
-                best_move = m;
-                if score > alpha {
-                    alpha = score;
-                    if score >= beta {
-                        break;
+                if score > best {
+                    best = score;
+                    best_move = m;
+                    if score > alpha {
+                        alpha = score;
+                        if score >= beta {
+                            break;
+                        }
                     }
                 }
             }
@@ -1936,9 +2083,9 @@ impl Searcher {
                 caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
                 for k in 0..caps_n {
                     let cm = caps[k].1;
+                    self.tt.prefetch(pos.key_after(cm));
                     let piece_before = piece_type(pos.board[cm.from() as usize]);
                     pos.make_move(cm);
-                    self.tt.prefetch(pos.zobrist);
                     self.move_stack[ply] = (piece_before, cm.to() as usize);
                     let legal_pc = !pos.in_check(pos.stm.flip());
                     let mut v = -INF;
@@ -1997,9 +2144,9 @@ impl Searcher {
                 caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
                 for k in 0..caps_n {
                     let cm = caps[k].1;
+                    self.tt.prefetch(pos.key_after(cm));
                     let piece_before = piece_type(pos.board[cm.from() as usize]);
                     pos.make_move(cm);
-                    self.tt.prefetch(pos.zobrist);
                     self.move_stack[ply] = (piece_before, cm.to() as usize);
                     let legal_pc = !pos.in_check(pos.stm.flip());
                     let v = if legal_pc {
@@ -2043,9 +2190,9 @@ impl Searcher {
                 }
             }
             if best_cap != Move::NULL {
+                self.tt.prefetch(pos.key_after(best_cap));
                 let piece_before = piece_type(pos.board[best_cap.from() as usize]);
                 pos.make_move(best_cap);
-                self.tt.prefetch(pos.zobrist);
                 self.move_stack[ply] = (piece_before, best_cap.to() as usize);
                 let legal_pc = !pos.in_check(pos.stm.flip());
                 let v = if legal_pc {
@@ -2418,9 +2565,9 @@ impl Searcher {
             }
             let saved_null = self.null_ply;
             let saved_ctx = self.move_stack[ply];
+            self.tt.prefetch(pos.key_after_null());
             self.move_stack[ply] = (6, 0);
             pos.make_null_move();
-            self.tt.prefetch(pos.zobrist);
             self.null_ply = ply + 1;
             let score = -self.search_child(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, !cut_node, false);
             self.null_ply = saved_null;
@@ -2565,12 +2712,12 @@ impl Searcher {
                 }
             }
 
+            self.tt.prefetch(pos.key_after(m));
             if !pos.is_legal_fast(m, pinned, in_check) {
                 continue;
             }
             let gives_check = pos.gives_check_fast(m, &check_sq, dc_cands);
             pos.make_move(m);
-            self.tt.prefetch(pos.zobrist);
             self.move_stack[ply] = (piece_before, m.to() as usize);
             move_count += 1;
             let saved_ext = self.ext_used[ply + 1];
@@ -2798,19 +2945,24 @@ impl Searcher {
             let pi = (pos.pawn_key as usize) & CORR_MASK;
             let nw = (pos.nonpawn_key[0] as usize) & CORR_MASK;
             let nb = (pos.nonpawn_key[1] as usize) & CORR_MASK;
+            let mi = (pos.minor_key as usize) & CORR_MASK;
+            let ma = (pos.major_key as usize) & CORR_MASK;
             update_corr_entry(&mut self.pawn_corr[c][pi], bonus);
             update_corr_entry(&mut self.nonpawn_corr[c][0][nw], bonus);
             update_corr_entry(&mut self.nonpawn_corr[c][1][nb], bonus);
+            update_corr_entry(&mut self.minor_corr[c][mi], bonus);
+            update_corr_entry(&mut self.major_corr[c][ma], bonus);
             if ply >= 1 {
-                let (pp, pt) = self.move_stack[ply - 1];
-                if pp < 6 {
-                    update_corr_entry(&mut self.cont_corr[c][pp][pt], bonus);
-                }
-            }
-            if ply >= 2 {
-                let (pp, pt) = self.move_stack[ply - 2];
-                if pp < 6 {
-                    update_corr_entry(&mut self.cont2_corr[c][pp][pt], bonus);
+                let (p1, t1) = self.move_stack[ply - 1];
+                if p1 < 6 {
+                    update_corr_entry(&mut self.cont_corr[c][p1][t1], bonus);
+                    if ply >= 2 {
+                        let (p2, t2) = self.move_stack[ply - 2];
+                        if p2 < 6 {
+                            update_corr_entry(&mut self.cont2_corr[c][p2][t2], bonus);
+                            update_corr_entry(&mut self.cont_2d_corr[p2][t2][p1][t1], bonus);
+                        }
+                    }
                 }
             }
         }
@@ -2890,8 +3042,13 @@ impl Searcher {
         out
     }
 
-    pub fn best_ponder_move(&self) -> Option<Move> {
-        self.best_pv.get(1).copied().filter(|&m| m != Move::NULL)
+    pub fn best_ponder_move(&self, pos: &Position, best: Move) -> Option<Move> {
+        if best == Move::NULL || self.best_pv.first().copied() != Some(best) {
+            return None;
+        }
+        let pm = self.best_pv.get(1).copied().filter(|&m| m != Move::NULL)?;
+        let checked = Self::sanitize_pv(pos, &[best, pm]);
+        (checked.len() == 2).then_some(pm)
     }
 
     fn print_info(
@@ -3280,6 +3437,14 @@ impl Searcher {
                     } else {
                         prev_best
                     };
+                    if best != Move::NULL && self.best_pv.first().copied() != Some(best) {
+                        let p = Self::sanitize_pv(pos, &self.pv_line());
+                        if p.first().copied() == Some(best) {
+                            self.best_pv = p;
+                        } else {
+                            self.best_pv = vec![best];
+                        }
+                    }
                     break;
                 }
                 let p = Self::sanitize_pv(pos, &self.pv_line());
@@ -3404,7 +3569,7 @@ impl Searcher {
                                 let instability = (0.78 + 1.35 * tot_best_changes).clamp(0.70, 2.20);
 
                                 let mut drop_term = 0.008 * ((prev_iter_score - score) as f64);
-                                if self.last_game_score != INF {
+                                if self.last_game_score != INF && self.last_game_stm == Some(pos.stm) {
                                     drop_term += 0.012 * ((self.last_game_score - score) as f64);
                                 }
                                 let falling = (1.0 + drop_term).clamp(0.57, 1.70);
@@ -3489,6 +3654,7 @@ impl Searcher {
 
         if self.time_managed && best_score.abs() < MATE_IN_MAX {
             self.last_game_score = best_score;
+            self.last_game_stm = Some(pos.stm);
         }
         (best, best_score)
     }

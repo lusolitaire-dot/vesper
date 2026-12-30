@@ -15,21 +15,37 @@ use std::sync::OnceLock;
 const ROOK_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const BISHOP_DIRS: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[repr(C, align(32))]
+#[derive(Copy, Clone)]
 struct MagicEntry {
     mask: Bitboard,
     magic: u64,
-    offset: usize,
+    ptr: *const Bitboard,
     shift: u32,
+}
+
+impl Default for MagicEntry {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            magic: 0,
+            ptr: std::ptr::null(),
+            shift: 0,
+        }
+    }
 }
 
 pub struct Magics {
     rook: [MagicEntry; 64],
     bishop: [MagicEntry; 64],
-    rook_table: Box<[Bitboard]>,
-    bishop_table: Box<[Bitboard]>,
+    _rook_table: Box<[Bitboard]>,
+    _bishop_table: Box<[Bitboard]>,
 }
+
+// SAFETY: Magics tables are immutable once constructed inside `OnceLock<Magics>`
+// and the boxed slices stay pinned at fixed heap addresses for `'static`.
+unsafe impl Send for Magics {}
+unsafe impl Sync for Magics {}
 
 static MAGICS: OnceLock<Magics> = OnceLock::new();
 
@@ -158,6 +174,8 @@ fn build() -> Magics {
 
     let mut rook = [MagicEntry::default(); 64];
     let mut bishop = [MagicEntry::default(); 64];
+    let mut rook_offsets = [0usize; 64];
+    let mut bishop_offsets = [0usize; 64];
     let mut rook_table = Vec::with_capacity(102_400);
     let mut bishop_table = Vec::with_capacity(5_248);
 
@@ -165,19 +183,21 @@ fn build() -> Magics {
         #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
         {
             let (mask, table) = build_pext_square(s, &ROOK_DIRS);
+            rook_offsets[s as usize] = rook_table.len();
             rook[s as usize] = MagicEntry {
                 mask,
                 magic: 0,
-                offset: rook_table.len(),
+                ptr: std::ptr::null(),
                 shift: 0,
             };
             rook_table.extend_from_slice(&table);
 
             let (mask, table) = build_pext_square(s, &BISHOP_DIRS);
+            bishop_offsets[s as usize] = bishop_table.len();
             bishop[s as usize] = MagicEntry {
                 mask,
                 magic: 0,
-                offset: bishop_table.len(),
+                ptr: std::ptr::null(),
                 shift: 0,
             };
             bishop_table.extend_from_slice(&table);
@@ -186,19 +206,21 @@ fn build() -> Magics {
         #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
         {
             let (magic, shift, mask, table) = find_magic(s, &ROOK_DIRS, &mut rng);
+            rook_offsets[s as usize] = rook_table.len();
             rook[s as usize] = MagicEntry {
                 mask,
                 magic,
-                offset: rook_table.len(),
+                ptr: std::ptr::null(),
                 shift,
             };
             rook_table.extend_from_slice(&table);
 
             let (magic, shift, mask, table) = find_magic(s, &BISHOP_DIRS, &mut rng);
+            bishop_offsets[s as usize] = bishop_table.len();
             bishop[s as usize] = MagicEntry {
                 mask,
                 magic,
-                offset: bishop_table.len(),
+                ptr: std::ptr::null(),
                 shift,
             };
             bishop_table.extend_from_slice(&table);
@@ -208,11 +230,20 @@ fn build() -> Magics {
     debug_assert_eq!(rook_table.len(), 102_400);
     debug_assert_eq!(bishop_table.len(), 5_248);
 
+    let rook_box = rook_table.into_boxed_slice();
+    let bishop_box = bishop_table.into_boxed_slice();
+    let rbase = rook_box.as_ptr();
+    let bbase = bishop_box.as_ptr();
+    for s in 0..64 {
+        rook[s].ptr = unsafe { rbase.add(rook_offsets[s]) };
+        bishop[s].ptr = unsafe { bbase.add(bishop_offsets[s]) };
+    }
+
     Magics {
         rook,
         bishop,
-        rook_table: rook_table.into_boxed_slice(),
-        bishop_table: bishop_table.into_boxed_slice(),
+        _rook_table: rook_box,
+        _bishop_table: bishop_box,
     }
 }
 
@@ -242,7 +273,7 @@ impl Magics {
             let idx = std::arch::x86_64::_pext_u64(occ, e.mask) as usize;
             #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
             let idx = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
-            *self.rook_table.get_unchecked(e.offset + idx)
+            *e.ptr.add(idx)
         }
     }
 
@@ -255,7 +286,7 @@ impl Magics {
             let idx = std::arch::x86_64::_pext_u64(occ, e.mask) as usize;
             #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
             let idx = ((occ & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
-            *self.bishop_table.get_unchecked(e.offset + idx)
+            *e.ptr.add(idx)
         }
     }
 

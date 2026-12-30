@@ -215,12 +215,11 @@ impl Engine {
             .spawn(move || {
                 crate::search::set_high_qos();
                 let (mv, _score) = searcher.search(&mut pos, limits);
-                let out_line = if let Some(pm) = searcher.best_ponder_move() {
-                    format!(
-                        "bestmove {} ponder {}",
-                        pos.format_uci_move(mv),
-                        pos.format_uci_move(pm)
-                    )
+                let out_line = if let Some(pm) = searcher.best_ponder_move(&pos, mv) {
+                    let mv_str = pos.format_uci_move(mv);
+                    let mut post = pos.clone();
+                    post.make_move(mv);
+                    format!("bestmove {} ponder {}", mv_str, post.format_uci_move(pm))
                 } else {
                     format!("bestmove {}", pos.format_uci_move(mv))
                 };
@@ -295,6 +294,7 @@ fn load_eval_path(path: &str) {
     if path == "none" {
         crate::nnue::unload();
         crate::screlu::unload();
+        crate::v5::unload();
         crate::patricia::unload();
         #[cfg(feature = "eval-sf18")]
         crate::sf18::unload();
@@ -304,6 +304,7 @@ fn load_eval_path(path: &str) {
     if std::path::Path::new(path).is_dir() {
         crate::nnue::unload();
         crate::screlu::unload();
+        crate::v5::unload();
         #[cfg(feature = "eval-sf18")]
         crate::sf18::unload();
         match crate::patricia::load_dir(path) {
@@ -313,10 +314,38 @@ fn load_eval_path(path: &str) {
         return;
     }
 
+    let is_v5 = std::fs::metadata(path)
+        .map(|m| crate::v5::is_v5_size(m.len()))
+        .unwrap_or(false)
+        || std::fs::File::open(path)
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut magic = [0u8; 8];
+                f.read_exact(&mut magic)?;
+                Ok(&magic == crate::v5::MAGIC || &magic == crate::v5::MAGIC_RES)
+            })
+            .unwrap_or(false);
+    if is_v5 {
+        crate::patricia::unload();
+        crate::nnue::unload();
+        crate::screlu::unload();
+        crate::chromatique::unload();
+        #[cfg(feature = "eval-sf18")]
+        crate::sf18::unload();
+        match crate::v5::load(path) {
+            Ok((hl, l1, l2)) => {
+                println!("info string v5 deep-head loaded {} ({}->{}-{}->1)", path, hl, l1, l2);
+            }
+            Err(e) => eprintln!("info string {e}"),
+        }
+        return;
+    }
+
     if let Ok(meta) = std::fs::metadata(path) {
         if crate::screlu::is_screlu_size(meta.len()) {
             crate::patricia::unload();
             crate::nnue::unload();
+            crate::v5::unload();
             crate::chromatique::unload();
             #[cfg(feature = "eval-sf18")]
             crate::sf18::unload();
@@ -467,7 +496,7 @@ pub fn run() {
                     not(feature = "embed-patricia"),
                     not(feature = "eval-sf18")
                 ))]
-                println!("id name Vesper 1.2.1");
+                println!("id name Vesper 1.3.0");
                 println!("id author lusolitaire-dot & Antigravity");
                 println!("option name Hash type spin default 16 min 1 max 16384");
                 println!("option name Clear Hash type button");
