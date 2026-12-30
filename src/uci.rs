@@ -24,6 +24,7 @@ struct Engine {
     search_params: crate::search::SearchParams,
     use_mcts: bool,
     mcts_qsearch: bool,
+    mcts_scout: bool,
     mcts_cpuct: i32,
     /// Set while a search is running on the worker thread.
     searching: bool,
@@ -47,6 +48,7 @@ impl Engine {
             search_params: crate::search::SearchParams::default(),
             use_mcts: false,
             mcts_qsearch: false,
+            mcts_scout: true,
             mcts_cpuct: 145,
             searching: false,
         }
@@ -524,6 +526,7 @@ pub fn run() {
                 println!("option name SearchParams type string default <defaults>");
                 println!("option name UseMCTS type check default false");
                 println!("option name MctsQsearch type check default false");
+                println!("option name MctsScout type check default true");
                 println!("option name MctsCpuct type spin default 145 min 50 max 400");
                 #[cfg(any(feature = "embed-net", feature = "embed-screlu"))]
                 println!("option name EvalFile type string default <embedded>");
@@ -707,6 +710,12 @@ pub fn run() {
                                 s.mcts_cfg.use_qsearch = is_true;
                             }
                         }
+                        "mctsscout" => {
+                            eng.mcts_scout = is_true;
+                            if let Some(s) = eng.searcher.as_mut() {
+                                s.mcts_cfg.use_scout = is_true;
+                            }
+                        }
                         "mctscpuct" => {
                             if let Ok(v) = val.parse::<i32>() {
                                 eng.mcts_cpuct = v.clamp(50, 400);
@@ -758,6 +767,7 @@ pub fn run() {
                     s.params = eng.search_params;
                     s.use_mcts = eng.use_mcts;
                     s.mcts_cfg.use_qsearch = eng.mcts_qsearch;
+                    s.mcts_cfg.use_scout = eng.mcts_scout;
                     s.mcts_cfg.cpuct = eng.mcts_cpuct as f32 / 100.0;
                     s.mcts_cfg.hash_mb = eng.hash_mb;
                 }

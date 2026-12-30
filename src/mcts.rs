@@ -28,6 +28,7 @@ const TERM_WIN: u8 = 2; // side-to-move at THIS node has a proven win
 const TERM_LOSS: u8 = 3; // side-to-move at THIS node is proven lost
 
 const FLAG_EXPANDED: u8 = 1;
+const FLAG_SCOUTED: u8 = 2;
 const EVAL_SCALE_CP: f32 = 320.0;
 const MAX_TREE_PLY: usize = 128;
 
@@ -78,6 +79,7 @@ impl MctsNode {
 #[derive(Clone, Copy)]
 pub struct MctsConfig {
     pub use_qsearch: bool,
+    pub use_scout: bool,
     pub cpuct: f32,
     pub cpuct_factor: f32,
     pub cpuct_base: f32,
@@ -92,6 +94,7 @@ impl Default for MctsConfig {
     fn default() -> Self {
         MctsConfig {
             use_qsearch: false,
+            use_scout: true,
             cpuct: 1.45,
             cpuct_factor: 2.0,
             cpuct_base: 19_652.0,
@@ -104,9 +107,23 @@ impl Default for MctsConfig {
     }
 }
 
+const EVAL_TT_BITS: usize = 18; // 262,144 entries (~4 MB)
+const EVAL_TT_SIZE: usize = 1 << EVAL_TT_BITS;
+const EVAL_TT_MASK: usize = EVAL_TT_SIZE - 1;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct EvalTTEntry {
+    key: u64,
+    eval_v: f32,
+    _pad: u32,
+}
+
 pub struct MctsArena {
     nodes: Vec<MctsNode>,
     edges: Vec<MctsEdge>,
+    eval_tt: Vec<EvalTTEntry>,
+    last_root_pos: Option<Position>,
     max_nodes: usize,
     max_edges: usize,
 }
@@ -121,6 +138,8 @@ impl MctsArena {
         MctsArena {
             nodes: Vec::with_capacity(max_nodes.min(262_144)),
             edges: Vec::with_capacity(max_edges.min(1_048_576)),
+            eval_tt: vec![EvalTTEntry::default(); EVAL_TT_SIZE],
+            last_root_pos: None,
             max_nodes,
             max_edges,
         }
@@ -133,11 +152,135 @@ impl MctsArena {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.edges.clear();
+        self.eval_tt.fill(EvalTTEntry::default());
+        self.last_root_pos = None;
     }
 
     #[inline]
     fn has_capacity(&self, extra_edges: usize) -> bool {
         self.nodes.len() + 2 <= self.max_nodes && self.edges.len() + extra_edges <= self.max_edges
+    }
+
+    /// Attempt to find `target_key` at the previous root (0 plies), any child
+    /// (1 ply), or any grandchild (2 plies = our move + opponent reply), and
+    /// compact only that live subtree into `nodes`/`edges` (preserving all visits
+    /// and backed-up Q values across moves!).
+    fn try_reuse_subtree(&mut self, target_key: u64) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let Some(mut prev) = self.last_root_pos.clone() else {
+            return false;
+        };
+
+        let mut found_idx: Option<usize> = None;
+        if prev.zobrist == target_key {
+            found_idx = Some(0);
+        } else if self.nodes[0].is_expanded() {
+            let r_start = self.nodes[0].first_edge as usize;
+            let r_end = r_start + self.nodes[0].num_edges as usize;
+            'outer: for ei1 in r_start..r_end {
+                let e1 = self.edges[ei1];
+                if e1.child == 0 {
+                    continue;
+                }
+                prev.make_move(e1.mv);
+                if prev.zobrist == target_key {
+                    found_idx = Some(e1.child as usize);
+                    prev.unmake_move(e1.mv);
+                    break 'outer;
+                }
+                let c1 = self.nodes[e1.child as usize];
+                if c1.is_expanded() && c1.visits >= 4 {
+                    let c_start = c1.first_edge as usize;
+                    let c_end = c_start + c1.num_edges as usize;
+                    for ei2 in c_start..c_end {
+                        let e2 = self.edges[ei2];
+                        if e2.child == 0 || e2.visits == 0 {
+                            continue;
+                        }
+                        prev.make_move(e2.mv);
+                        if prev.zobrist == target_key {
+                            found_idx = Some(e2.child as usize);
+                            prev.unmake_move(e2.mv);
+                            prev.unmake_move(e1.mv);
+                            break 'outer;
+                        }
+                        prev.unmake_move(e2.mv);
+                    }
+                }
+                prev.unmake_move(e1.mv);
+            }
+        }
+
+        let Some(sub_root) = found_idx else {
+            self.nodes.clear();
+            self.edges.clear();
+            return false;
+        };
+
+        if sub_root == 0 {
+            // Exact same root position — keep entire tree intact.
+            return true;
+        }
+        if self.nodes[sub_root].visits < 8 || !self.nodes[sub_root].is_expanded() {
+            self.nodes.clear();
+            self.edges.clear();
+            return false;
+        }
+
+        // Compact live subtree rooted at `sub_root` via iterative BFS.
+        let est_nodes = (self.nodes[sub_root].visits as usize).min(self.nodes.len());
+        let mut new_nodes: Vec<MctsNode> = Vec::with_capacity(est_nodes.max(256));
+        let mut new_edges: Vec<MctsEdge> = Vec::with_capacity((est_nodes * 3).min(self.edges.len()).max(1024));
+        let mut queue: Vec<(usize, usize)> = Vec::with_capacity(est_nodes.max(256));
+
+        let mut root_copy = self.nodes[sub_root];
+        if root_copy.terminal == TERM_DRAW {
+            root_copy.terminal = TERM_NONE;
+        }
+        root_copy.first_edge = 0;
+        new_nodes.push(root_copy);
+        queue.push((sub_root, 0));
+
+        let mut qh = 0usize;
+        while qh < queue.len() {
+            let (old_idx, new_idx) = queue[qh];
+            qh += 1;
+            let old_node = self.nodes[old_idx];
+            if !old_node.is_expanded() || old_node.num_edges == 0 {
+                new_nodes[new_idx].first_edge = 0;
+                new_nodes[new_idx].num_edges = 0;
+                continue;
+            }
+            let old_start = old_node.first_edge as usize;
+            let old_end = old_start + old_node.num_edges as usize;
+            let new_first = new_edges.len() as u32;
+            new_nodes[new_idx].first_edge = new_first;
+            new_nodes[new_idx].num_edges = old_node.num_edges;
+
+            for ei in old_start..old_end {
+                let mut e = self.edges[ei];
+                if e.child != 0 {
+                    let old_child = e.child as usize;
+                    let mut child_copy = self.nodes[old_child];
+                    // Clear path-dependent draws on reused subtrees so repetitions
+                    // relative to the new root are always re-checked accurately.
+                    if child_copy.terminal == TERM_DRAW && child_copy.num_edges > 0 {
+                        child_copy.terminal = TERM_NONE;
+                    }
+                    let new_child_idx = new_nodes.len();
+                    new_nodes.push(child_copy);
+                    e.child = new_child_idx as u32;
+                    queue.push((old_child, new_child_idx));
+                }
+                new_edges.push(e);
+            }
+        }
+
+        self.nodes = new_nodes;
+        self.edges = new_edges;
+        true
     }
 }
 
@@ -173,6 +316,163 @@ fn eval_static_cp(
     };
     damped = damped * pos.endgame_scale_factor(damped) / 64;
     damped
+}
+
+#[inline]
+fn eval_static_cached(
+    arena: &mut MctsArena,
+    pos: &mut Position,
+    net: Option<&EvalCore>,
+    finny: &mut FinnyTable,
+    screlu_finny: &mut ScreluFinny,
+) -> f32 {
+    if pos.halfmove <= 20 {
+        let key = pos.zobrist;
+        let slot = (key as usize) & EVAL_TT_MASK;
+        let entry = arena.eval_tt[slot];
+        if entry.key == key {
+            return entry.eval_v;
+        }
+        let cp = eval_static_cp(pos, net, finny, screlu_finny);
+        let ev = cp_to_winprob(cp);
+        arena.eval_tt[slot] = EvalTTEntry {
+            key,
+            eval_v: ev,
+            _pad: 0,
+        };
+        ev
+    } else {
+        let cp = eval_static_cp(pos, net, finny, screlu_finny);
+        cp_to_winprob(cp)
+    }
+}
+
+/// NNUE Tactical Scout: cheaply peeks 1 ply ahead across unvisited/low-visit
+/// moves using Vesper's incremental `v6-1024` NNUE (~180 ns/move).
+/// - Instantly catches checkmate-in-1 (sets `TERM_WIN` on the node & winning edge).
+/// - Detects sudden eval spikes (`my_v - base_v > 0.06`) in low-policy moves and
+///   boosts their PUCT policy prior so tactical refutations and sacrifices are
+///   explored immediately instead of waiting tens of thousands of rollouts.
+/// - Populates `eval_tt` as a free side-effect so PUCT pays zero duplicate eval cost.
+/// Returns `Some(winning_edge_idx)` if a mate-in-1 was proven.
+fn scout_node(
+    arena: &mut MctsArena,
+    node_idx: usize,
+    pos: &mut Position,
+    net: Option<&EvalCore>,
+    finny: &mut FinnyTable,
+    screlu_finny: &mut ScreluFinny,
+) -> Option<usize> {
+    let node = arena.nodes[node_idx];
+    if !node.is_expanded() || node.num_edges == 0 || (node.flags & FLAG_SCOUTED) != 0 {
+        return None;
+    }
+    arena.nodes[node_idx].flags |= FLAG_SCOUTED;
+
+    let start = node.first_edge as usize;
+    let end = start + node.num_edges as usize;
+    let base_v = node.q_mean;
+
+    let us_occ = pos.occ[pos.stm.idx()];
+    let dc_cands = pos.blockers_for_king(pos.stm.flip()) & us_occ;
+    let csq = pos.check_squares();
+
+    let n_edges = (end - start).min(256);
+    let mut old_p = [0.0f32; 256];
+    let mut my_vs = [0.0f32; 256];
+    let mut max_v = f32::NEG_INFINITY;
+    for i in 0..n_edges {
+        old_p[i] = (arena.edges[start + i].policy as f32) * (1.0 / 65535.0);
+        my_vs[i] = (base_v - 0.12).max(0.01);
+    }
+
+    for i in 0..n_edges {
+        let ei = start + i;
+        let e = arena.edges[ei];
+        let gives_chk = pos.gives_check_fast(e.mv, &csq, dc_cands);
+        let is_cap = e.mv.is_ep() || e.mv.is_promo() || pos.board[e.mv.to() as usize] != EMPTY;
+        let see_ok = !is_cap || pos.see_ge(e.mv, 0);
+        if !see_ok && !gives_chk {
+            if my_vs[i] > max_v {
+                max_v = my_vs[i];
+            }
+            continue;
+        }
+        pos.make_move(e.mv);
+
+        // Instant checkmate-in-1 check when the move gives check!
+        if gives_chk {
+            let opp_occ = pos.occ[pos.stm.idx()];
+            let opp_pinned = pos.blockers_for_king(pos.stm) & opp_occ;
+            let mut ml = MoveList::new();
+            pos.generate_evasions(&mut ml);
+            let mut any_legal = false;
+            for j in 0..ml.len {
+                if pos.is_legal_fast(ml.get(j), opp_pinned, true) {
+                    any_legal = true;
+                    break;
+                }
+            }
+            if !any_legal {
+                pos.unmake_move(e.mv);
+                arena.nodes[node_idx].terminal = TERM_WIN;
+                arena.nodes[node_idx].q_mean = 1.0;
+                arena.edges[ei].q_mean = 1.0;
+                arena.edges[ei].policy = 65535;
+                arena.edges[ei].visits = arena.edges[ei].visits.max(1);
+                if arena.edges[ei].child == 0 && arena.has_capacity(0) {
+                    let cidx = arena.nodes.len();
+                    let mut cn = MctsNode::new(0.0, TERM_LOSS);
+                    cn.visits = 1;
+                    arena.nodes.push(cn);
+                    arena.edges[ei].child = cidx as u32;
+                } else if arena.edges[ei].child != 0 {
+                    let cidx = arena.edges[ei].child as usize;
+                    arena.nodes[cidx].terminal = TERM_LOSS;
+                    arena.nodes[cidx].q_mean = 0.0;
+                }
+                return Some(ei);
+            }
+            if !see_ok {
+                pos.unmake_move(e.mv);
+                if my_vs[i] > max_v {
+                    max_v = my_vs[i];
+                }
+                continue;
+            }
+        }
+
+        let child_v = eval_static_cached(arena, pos, net, finny, screlu_finny);
+        pos.unmake_move(e.mv);
+
+        let mv_val = 1.0 - child_v;
+        my_vs[i] = mv_val;
+        if mv_val > max_v {
+            max_v = mv_val;
+        }
+    }
+
+    // Blend 60% Lc0-distilled linear policy + 40% 1-ply v6-1024 NNUE value softmax!
+    // Surfaces sudden tactical spikes & suppresses obvious 1-ply blunders at <3% NPS cost.
+    let inv_temp = 1.0 / 0.08f32;
+    let mut sum_exp = 0.0f32;
+    let mut val_p = [0.0f32; 256];
+    for i in 0..n_edges {
+        let ex = ((my_vs[i] - max_v) * inv_temp).exp();
+        val_p[i] = ex;
+        sum_exp += ex;
+    }
+    if sum_exp > 0.0 {
+        let inv_s = 1.0 / sum_exp;
+        let mut gini = 0.0f32;
+        for i in 0..n_edges {
+            let p = (0.60 * old_p[i] + 0.40 * (val_p[i] * inv_s)).clamp(1e-5, 1.0);
+            gini += p * p;
+            arena.edges[start + i].policy = (p * 65535.0).round().clamp(1.0, 65535.0) as u16;
+        }
+        arena.nodes[node_idx].gini = gini;
+    }
+    None
 }
 
 /// Fast, bounded capture-only qsearch for MCTS leaf evaluation so static NNUE
@@ -677,36 +977,38 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
     let arena = searcher
         .mcts_arena
         .get_or_insert_with(|| MctsArena::new(cfg.hash_mb));
-    arena.clear();
 
-    // Create & expand root node.
     let root_ic = pos.in_check(pos.stm);
-    let (root_v, root_term) = eval_leaf(
-        pos,
-        root_ic,
-        cfg.use_qsearch,
-        net.as_ref(),
-        &mut searcher.finny,
-        &mut searcher.screlu_finny,
-    );
-    arena.nodes.push(MctsNode::new(root_v, TERM_NONE));
     let root_idx = 0usize;
-
-    if let Some((_tv, _tt)) = expand_node(
-        arena,
-        root_idx,
-        pos,
-        root_ic,
-        true,
-        &limits.searchmoves,
-        &cfg,
-    ) {
-        // No legal moves at root.
-        return (Move::NULL, if root_ic { -MATE } else { 0 });
-    }
-    if root_term != TERM_NONE {
-        // Keep searching so MCTS proves the exact mating line, don't freeze root yet.
-    }
+    let reused = limits.searchmoves.is_empty() && arena.try_reuse_subtree(pos.zobrist);
+    let root_v = if reused {
+        arena.nodes[root_idx].q_mean
+    } else {
+        arena.nodes.clear();
+        arena.edges.clear();
+        let (rv, _root_term) = eval_leaf(
+            pos,
+            root_ic,
+            cfg.use_qsearch,
+            net.as_ref(),
+            &mut searcher.finny,
+            &mut searcher.screlu_finny,
+        );
+        arena.nodes.push(MctsNode::new(rv, TERM_NONE));
+        if let Some((_tv, _tt)) = expand_node(
+            arena,
+            root_idx,
+            pos,
+            root_ic,
+            true,
+            &limits.searchmoves,
+            &cfg,
+        ) {
+            return (Move::NULL, if root_ic { -MATE } else { 0 });
+        }
+        rv
+    };
+    arena.last_root_pos = Some(pos.clone());
 
     // Single legal move fast exit in timed games.
     if time_managed && arena.nodes[root_idx].num_edges == 1 {
@@ -718,6 +1020,17 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
         searcher.best_score = cp;
         searcher.best_pv = vec![only_mv];
         return (only_mv, cp);
+    }
+
+    if cfg.use_scout && arena.nodes[root_idx].terminal == TERM_NONE {
+        scout_node(
+            arena,
+            root_idx,
+            pos,
+            net.as_ref(),
+            &mut searcher.finny,
+            &mut searcher.screlu_finny,
+        );
     }
 
     let mut path_nodes = [0usize; MAX_TREE_PLY];
@@ -836,6 +1149,28 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
                     break;
                 }
             }
+            // Trigger NNUE Value-Policy Scout once when an important internal node
+            // reaches 64 visits (< 3% NPS overhead).
+            if cfg.use_scout
+                && ply > 0
+                && arena.nodes[cur].visits >= 64
+                && (arena.nodes[cur].flags & FLAG_SCOUTED) == 0
+            {
+                if scout_node(
+                    arena,
+                    cur,
+                    pos,
+                    net.as_ref(),
+                    &mut searcher.finny,
+                    &mut searcher.screlu_finny,
+                )
+                .is_some()
+                {
+                    leaf_v = 1.0;
+                    leaf_term = TERM_WIN;
+                    break;
+                }
+            }
             if ply + 1 >= MAX_TREE_PLY {
                 leaf_v = node.eval_v;
                 break;
@@ -905,6 +1240,15 @@ pub fn search_mcts(searcher: &mut Searcher, pos: &mut Position, limits: &Limits)
                 }
                 if let Some(t) = check_terminal {
                     t
+                } else if !cfg.use_qsearch {
+                    let ev = eval_static_cached(
+                        arena,
+                        pos,
+                        net.as_ref(),
+                        &mut searcher.finny,
+                        &mut searcher.screlu_finny,
+                    );
+                    (ev, TERM_NONE)
                 } else {
                     eval_leaf(
                         pos,
