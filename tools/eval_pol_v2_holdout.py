@@ -34,12 +34,21 @@ def _load_map(repo_root: Path):
 def _move_idx(mv: chess.Move, flip: int, move_to_idx, up_to_idx) -> int:
     fs = mv.from_square ^ flip
     ts = mv.to_square ^ flip
-    if mv.promotion in (chess.KNIGHT, chess.BISHOP, chess.ROOK):
-        pr = {chess.KNIGHT: 0, chess.BISHOP: 1, chess.ROOK: 2}[mv.promotion]
+    # Lc0 1858 map: knight promotions use the plain from-to index; 1792+ holds rook/bishop/queen.
+    if mv.promotion in (chess.QUEEN, chess.BISHOP, chess.ROOK):
+        pr = {chess.ROOK: 0, chess.BISHOP: 1, chess.QUEEN: 2}[mv.promotion]
         idx = up_to_idx[(fs & 7) * 24 + (ts & 7) * 3 + pr]
         if idx != 0xFFFF:
             return idx
     return move_to_idx[fs * 64 + ts]
+
+
+def _lc0_uci(board: chess.Board, mv: chess.Move) -> str:
+    """UCI string in Lc0's notation: castling is king-takes-rook."""
+    if board.is_castling(mv):
+        rook_file = 7 if board.is_kingside_castling(mv) else 0
+        mv = chess.Move(mv.from_square, chess.square(rook_file, chess.square_rank(mv.from_square)))
+    return mv.uci()
 
 
 def _is_eg(board: chess.Board) -> bool:
@@ -77,9 +86,10 @@ def eval_bin(bin_path: Path, jsonl_path: Path) -> None:
         board = chess.Board(obj["fen"])
         priors = obj.get("priors") or {}
         legal = list(board.legal_moves)
+        keys = [_lc0_uci(board, m) for m in legal]
         if not legal or not priors:
             continue
-        t_probs = np.array([float(priors.get(m.uci(), 0.0)) for m in legal], dtype=np.float64)
+        t_probs = np.array([float(priors.get(k, 0.0)) for k in keys], dtype=np.float64)
         s = t_probs.sum()
         if s <= 0:
             continue
@@ -95,7 +105,7 @@ def eval_bin(bin_path: Path, jsonl_path: Path) -> None:
         vb = np.clip(acc[hl // 2 :], 0, qa)
         pw = np.minimum((va * vb) >> 9, 127)
 
-        idxs = np.array([_move_idx(m, flip, move_to_idx, up_to_idx) for m in legal], dtype=np.int64)
+        idxs = np.array([_move_idx(chess.Move.from_uci(k), flip, move_to_idx, up_to_idx) for k in keys], dtype=np.int64)
         logits = (l1w[idxs] @ pw) * inv + l1b[idxs]
         ex = np.exp(logits - logits.max())
         probs = ex / ex.sum()
