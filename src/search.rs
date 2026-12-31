@@ -2413,7 +2413,7 @@ impl Searcher {
         // Note: materialize NNUE at internal non-check nodes even on TT hits so
         // `nnue_stack[ply]` stays warm for all child moves (1-ply 2-row delta
         // instead of forcing 15+ children to replay multi-ply chains).
-        let (tt_store_eval, _raw_eval, corrected_eval) = if in_check {
+        let (tt_store_eval, raw_damped, corrected_eval) = if in_check {
             (EVAL_NONE as i32, EVAL_NONE as i32, INF)
         } else {
             let pure_raw = eval::evaluate_with_finny(
@@ -2431,6 +2431,11 @@ impl Searcher {
                 damped = damped * pos.endgame_scale_factor(damped) / 64;
             }
             (pure_raw, damped, self.adjust_eval(pos, ply, damped))
+        };
+        let corrplexity = if in_check {
+            0
+        } else {
+            (corrected_eval - raw_damped).abs()
         };
         let mut static_eval = corrected_eval;
         if !in_check && self.params.tt_eval != 0 {
@@ -2524,10 +2529,12 @@ impl Searcher {
             }
         }
 
-        // Reverse futility pruning (static null move pruning)
+        // Reverse futility pruning (static null move pruning): widen margin
+        // ONLY in sharp/volatile (`corrplexity > 20`) or `tt_pv` positions.
         let p = self.params;
         if !pv_node && !in_check && depth <= 7 && beta.abs() < TB_WIN_IN_MAX {
-            let margin = p.rfp_mult * depth - p.rfp_improving * (improving as i32);
+            let sharp_rfp = ((corrplexity - 20).max(0) * 3) / 4 + 35 * (tt_pv as i32);
+            let margin = p.rfp_mult * depth - p.rfp_improving * (improving as i32) + sharp_rfp;
             if static_eval - margin >= beta {
                 return if p.rfp_avg != 0 {
                     (static_eval + beta) / 2
@@ -2808,6 +2815,11 @@ impl Searcher {
                     }
                     if self.cutoff_cnt[ply + 1] > 3 {
                         r += 1024;
+                    }
+                    // Pure sharp-position expansion: lighten LMR only when NNUE
+                    // strongly disagrees with search (`corrplexity > 20`).
+                    if corrplexity > 20 {
+                        r -= ((corrplexity - 20) * 10).min(1536);
                     }
                     r = r.clamp(0, (new_depth - self.params.lmr_floor).max(0) * 1024);
                 }
