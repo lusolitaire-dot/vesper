@@ -9,8 +9,8 @@
 //!   - `l1_b`: `[1858]` `f32` LE
 //!
 //! Features (768): STM-perspective, vertically flipped when Black to move (`flip = 0x38`).
-//! No horizontal flip so canonical Lc0 1858 move indices map 1:1 with castling normalized
-//! (`e1g1`/`e1c1`). Evaluated via ARM64 NEON `vdotq_s32` (`sdot`) over legal moves only.
+//! No horizontal flip so canonical Lc0 1858 move indices map 1:1, with castling read as
+//! king-takes-rook (`e1h1`/`e1a1`). Evaluated via ARM64 NEON `vdotq_s32` (`sdot`) over legal moves only.
 
 use crate::mcts_policy_v2_map::{MOVE_TO_IDX, NUM_POLICY_MOVES, UNDERPROMO_TO_IDX};
 use crate::position::Position;
@@ -98,14 +98,21 @@ impl MctsPolicyV2 {
     #[inline]
     pub fn move_to_idx(m: Move, flip: u8) -> usize {
         let from_sq = (m.from() ^ flip) as usize;
-        let to_sq = (m.to() ^ flip) as usize;
+        let mut to_sq = (m.to() ^ flip) as usize;
+        // Lc0 training data stores castling as king-takes-rook (e1h1 / e1a1).
+        if m.is_castle() {
+            let rook_file = if (to_sq & 7) > (from_sq & 7) { 7 } else { 0 };
+            to_sq = (to_sq & !7) | rook_file;
+        }
         if m.is_promo() {
             let p = m.promo_pt();
-            if p == KNIGHT || p == BISHOP || p == ROOK {
+            // Lc0 1858 map: knight promotions use the plain from-to index (code 0);
+            // the 1792..1857 block holds rook (code 1), bishop (code 2), queen (code 3).
+            if p == QUEEN || p == BISHOP || p == ROOK {
                 let pr = match p {
-                    KNIGHT => 0,
+                    ROOK => 0,
                     BISHOP => 1,
-                    _ => 2,
+                    _ => 2, // QUEEN
                 };
                 let idx = UNDERPROMO_TO_IDX[(from_sq & 7) * 24 + (to_sq & 7) * 3 + pr];
                 if idx != 0xFFFF {
