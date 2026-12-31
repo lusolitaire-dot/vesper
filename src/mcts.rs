@@ -584,15 +584,15 @@ impl Default for MctsConfig {
         MctsConfig {
             use_qsearch: false,
             use_scout: false,
-            cpuct: 1.15,
-            root_cpuct: 1.15,
-            cpuct_factor: 2.0,
+            cpuct: 1.09,
+            root_cpuct: 1.21,
+            cpuct_factor: 1.59,
             cpuct_base: 19_652.0,
-            fpu_reduction: 0.28,
-            root_fpu_reduction: 0.10,
-            policy_temp: 1.00,
-            root_policy_temp: 1.15,
-            dynamism: 50,
+            fpu_reduction: 0.16,
+            root_fpu_reduction: 0.11,
+            policy_temp: 1.02,
+            root_policy_temp: 1.17,
+            dynamism: 51,
             hash_mb: 64,
         }
     }
