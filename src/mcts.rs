@@ -16,6 +16,7 @@
 //!   root move selection + exact MCTS-Solver terminal/mate propagation.
 
 use crate::eval::{self, EvalCore};
+use crate::mcts_policy_v2::MctsPolicyV2;
 use crate::mcts_value::{self, MctsValFinny, MctsValueNet};
 use crate::movegen::MoveList;
 use crate::nnue::FinnyTable;
@@ -347,7 +348,22 @@ impl ExtPolicyPair {
     }
 }
 
-static EXT_POLICY: RwLock<Option<Arc<ExtPolicyPair>>> = RwLock::new(None);
+pub enum AnyExtPolicy {
+    V1(ExtPolicyPair),
+    V2(MctsPolicyV2),
+}
+
+impl AnyExtPolicy {
+    #[inline]
+    fn eval_moves(&self, pos: &Position, moves: &[Move], out: &mut [f32]) {
+        match self {
+            AnyExtPolicy::V1(p) => p.eval_moves(pos, moves, out),
+            AnyExtPolicy::V2(p) => p.eval_moves(pos, moves, out),
+        }
+    }
+}
+
+static EXT_POLICY: RwLock<Option<Arc<AnyExtPolicy>>> = RwLock::new(None);
 
 pub fn load_ext_policy_dir(dir: &str) -> Result<(), String> {
     if dir.is_empty() || dir == "<empty>" || dir.eq_ignore_ascii_case("none") {
@@ -357,11 +373,21 @@ pub fn load_ext_policy_dir(dir: &str) -> Result<(), String> {
     let p = std::path::Path::new(dir);
     let mg = ExtPolicyHalf::load(&p.join("mg-policy.bin"), false)?;
     let eg = ExtPolicyHalf::load(&p.join("eg-policy.bin"), true)?;
-    *EXT_POLICY.write().unwrap() = Some(Arc::new(ExtPolicyPair { mg, eg }));
+    *EXT_POLICY.write().unwrap() = Some(Arc::new(AnyExtPolicy::V1(ExtPolicyPair { mg, eg })));
     Ok(())
 }
 
-fn ext_policy_snapshot() -> Option<Arc<ExtPolicyPair>> {
+pub fn load_ext_policy_v2_file(path: &str) -> Result<(), String> {
+    if path.is_empty() || path == "<empty>" || path.eq_ignore_ascii_case("none") {
+        *EXT_POLICY.write().unwrap() = None;
+        return Ok(());
+    }
+    let pol = MctsPolicyV2::load(std::path::Path::new(path))?;
+    *EXT_POLICY.write().unwrap() = Some(Arc::new(AnyExtPolicy::V2(pol)));
+    Ok(())
+}
+
+fn ext_policy_snapshot() -> Option<Arc<AnyExtPolicy>> {
     EXT_POLICY.read().ok().and_then(|g| g.clone())
 }
 
@@ -1192,7 +1218,7 @@ fn try_expand_node(
     is_root: bool,
     searchmoves: &[Move],
     cfg: &MctsConfig,
-    ext_pol: Option<&ExtPolicyPair>,
+    ext_pol: Option<&AnyExtPolicy>,
 ) -> Option<(f32, u8)> {
     let node = &arena.nodes[node_idx];
     if node
@@ -1692,7 +1718,7 @@ fn shared_dag_worker(
     cfg: MctsConfig,
     net: Option<&EvalCore>,
     val_net: Option<&MctsValueNet>,
-    ext_pol: Option<&ExtPolicyPair>,
+    ext_pol: Option<&AnyExtPolicy>,
     finny: &mut FinnyTable,
     screlu_finny: &mut ScreluFinny,
     val_finny: &mut MctsValFinny,

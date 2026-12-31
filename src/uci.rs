@@ -532,6 +532,7 @@ pub fn run() {
                 println!("option name MctsQsearch type check default false");
                 println!("option name MctsScout type check default false");
                 println!("option name MctsPolicyDir type string default <empty>");
+                println!("option name MctsPolicyV2File type string default <empty>");
                 println!("option name MctsValueFile type string default <empty>");
                 println!("option name MctsCpuct type spin default 115 min 50 max 400");
                 println!("option name MctsPolicyTemp type spin default 100 min 30 max 200");
@@ -727,6 +728,10 @@ pub fn run() {
                         "mctspolicydir" => match crate::mcts::load_ext_policy_dir(&val) {
                             Ok(()) => println!("info string mcts policy loaded {}", val),
                             Err(e) => eprintln!("info string mcts policy error: {e}"),
+                        },
+                        "mctspolicyv2file" => match crate::mcts::load_ext_policy_v2_file(&val) {
+                            Ok(()) => println!("info string mcts policy v2 loaded {}", val),
+                            Err(e) => eprintln!("info string mcts policy v2 error: {e}"),
                         },
                         "mctsvaluefile" => match crate::mcts_value::load_mcts_value_file(&val) {
                             Ok(()) => println!("info string mcts value net loaded {}", val),

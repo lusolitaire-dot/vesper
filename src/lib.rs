@@ -4,6 +4,8 @@ pub mod chromatique;
 pub mod eval;
 pub mod magics;
 pub mod mcts;
+pub mod mcts_policy_v2;
+pub mod mcts_policy_v2_map;
 pub mod mcts_value;
 pub mod movegen;
 pub mod nnue;

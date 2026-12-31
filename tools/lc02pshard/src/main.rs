@@ -9,12 +9,14 @@ use std::path::Path;
 use std::time::Instant;
 use tar::Archive;
 use tempest::bitboard::tables;
+use tempest::mcts_policy_v2::MctsPolicyV2;
 use tempest::movegen::MoveList;
 use tempest::position::Position as VPos;
 use tempest::types::*;
 
 const POL_PAD_FEAT: u16 = 768;
 const POL_MAX_MOVES: usize = 96;
+const V2_MAX_MOVES: usize = 64;
 const V6_REC_BYTES: usize = 8356;
 
 #[repr(C)]
@@ -25,7 +27,7 @@ struct SoftPShardRecord {
     probs_u16: [u16; POL_MAX_MOVES],
     n_feats: u8,
     n_moves: u8,
-    flags: u8, // bit 0: is_eg
+    flags: u8,
     pad: u8,
     root_q: f32,
 }
@@ -33,11 +35,33 @@ struct SoftPShardRecord {
 impl SoftPShardRecord {
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        // SAFETY: #[repr(C)] with zero padding holes (64 + 192 + 192 + 192 + 4 + 4 = 648 bytes).
         unsafe {
             std::slice::from_raw_parts(
                 (self as *const SoftPShardRecord) as *const u8,
                 std::mem::size_of::<SoftPShardRecord>(),
+            )
+        }
+    }
+}
+
+#[repr(C)]
+struct PolV2Record {
+    feats: [u16; 32],         // 64B (768 = pad)
+    move_idx: [u16; V2_MAX_MOVES],  // 128B (0..1857)
+    probs_u16: [u16; V2_MAX_MOVES], // 128B
+    n_feats: u8,              // 1B
+    n_moves: u8,              // 1B
+    pad: u16,                 // 2B
+    root_q: f32,              // 4B
+}
+
+impl PolV2Record {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const PolV2Record) as *const u8,
+                std::mem::size_of::<PolV2Record>(),
             )
         }
     }
@@ -153,16 +177,95 @@ fn decode_v6_to_fen(rec: &[u8]) -> Option<String> {
     Some(s)
 }
 
+fn encode_v6_v2(rec: &[u8]) -> Option<PolV2Record> {
+    let ver = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+    let ifmt = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+    if ver != 6 || ifmt != 1 {
+        return None;
+    }
+    let root_q = read_f32_le(rec, 8280);
+
+    // Direct plane -> 768 STM-perspective features (NO horizontal flip -> 1:1 with Lc0 1858 indices!)
+    let mut out = PolV2Record {
+        feats: [POL_PAD_FEAT; 32],
+        move_idx: [0; V2_MAX_MOVES],
+        probs_u16: [0; V2_MAX_MOVES],
+        n_feats: 0,
+        n_moves: 0,
+        pad: 0,
+        root_q,
+    };
+    let mut nf = 0usize;
+    let mut wk = false;
+    let mut bk = false;
+    for i in 0..6 {
+        let mut pw = rev_files_u64(read_u64_le(rec, 7440 + i * 8));
+        while pw != 0 {
+            let sq = pw.trailing_zeros() as usize;
+            pw &= pw - 1;
+            if i == 5 {
+                wk = true;
+            }
+            if nf < 32 {
+                out.feats[nf] = (i * 64 + sq) as u16;
+                nf += 1;
+            }
+        }
+        let mut pb = rev_files_u64(read_u64_le(rec, 7440 + (i + 6) * 8));
+        while pb != 0 {
+            let sq = pb.trailing_zeros() as usize;
+            pb &= pb - 1;
+            if i == 5 {
+                bk = true;
+            }
+            if nf < 32 {
+                out.feats[nf] = (384 + i * 64 + sq) as u16;
+                nf += 1;
+            }
+        }
+    }
+    if !wk || !bk {
+        return None;
+    }
+    out.n_feats = nf as u8;
+
+    let mut nm = 0usize;
+    let mut p_sum = 0.0f32;
+    let mut raw_p = [0.0f32; V2_MAX_MOVES];
+    for idx in 0..1858 {
+        let p = read_f32_le(rec, 8 + idx * 4);
+        if p < 0.0 || !p.is_finite() {
+            continue;
+        }
+        if nm >= V2_MAX_MOVES {
+            return None;
+        }
+        out.move_idx[nm] = idx as u16;
+        raw_p[nm] = p;
+        p_sum += p;
+        nm += 1;
+    }
+    if nm == 0 || p_sum < 0.50 {
+        return None;
+    }
+    let inv = 65535.0f32 / p_sum;
+    for i in 0..nm {
+        out.probs_u16[i] = (raw_p[i] * inv).round().clamp(0.0, 65535.0) as u16;
+    }
+    out.n_moves = nm as u8;
+    // Keep clippy/compiler quiet about unused helper
+    let _ = MctsPolicyV2::move_to_idx;
+    Some(out)
+}
+
 fn encode_v6_soft(rec: &[u8]) -> Option<(SoftPShardRecord, bool, usize, usize)> {
     let fen = decode_v6_to_fen(rec)?;
     let pos = VPos::from_fen(&fen);
-    let stm = pos.stm; // always White
+    let stm = pos.stm;
     let ksq = pos.king_sq[stm.idx()];
     let flip: u8 = if (ksq & 7) <= 3 { 0x07 } else { 0 };
     let root_q = read_f32_le(rec, 8280);
 
-    // Map Lc0 legal policy entries -> ((from, to, promo_code), prob)
-    // promo_code: 0=none/queen, 1=N, 2=B, 3=R
     let mut lc0_probs: [f32; POL_MAX_MOVES] = [0.0; POL_MAX_MOVES];
     let mut lc0_keys: [(u8, u8, u8); POL_MAX_MOVES] = [(255, 255, 0); POL_MAX_MOVES];
     let mut lc0_n = 0usize;
@@ -178,7 +281,6 @@ fn encode_v6_soft(rec: &[u8]) -> Option<(SoftPShardRecord, bool, usize, usize)> 
         if fs == 255 {
             continue;
         }
-        // Normalize Lc0 king-captures-rook castling (e1h1 -> e1g1, e1a1 -> e1c1)
         if fs == wksq && pr == 0 {
             if ts == 7 && (fs as i32 - ts as i32).abs() > 1 {
                 ts = 6;
@@ -248,7 +350,6 @@ fn encode_v6_soft(rec: &[u8]) -> Option<(SoftPShardRecord, bool, usize, usize)> 
         pos.generate_pseudo(&mut ml);
     }
 
-    // Fast opp_att SEE pre-filter (identical to src/mcts.rs!)
     let opp = stm.flip();
     let opp_base = opp.idx() * 6;
     let opp_pawns = pos.bb[opp_base + PAWN];
@@ -367,11 +468,82 @@ fn encode_v6_soft(rec: &[u8]) -> Option<(SoftPShardRecord, bool, usize, usize)> 
     Some((out, is_eg, matched, lc0_n))
 }
 
+fn run_v2(tar_paths: &[String], out_path: &Path) {
+    assert_eq!(std::mem::size_of::<PolV2Record>(), 328);
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    let mut w = BufWriter::with_capacity(
+        16 * 1024 * 1024,
+        File::create(out_path).expect("create v2 shard"),
+    );
+    let t0 = Instant::now();
+    let mut buf = Vec::with_capacity(512 * 1024);
+    let mut chunks = 0usize;
+    let mut read_pos = 0usize;
+    let mut kept = 0usize;
+
+    for tp in tar_paths {
+        let file = File::open(tp).expect("open tar");
+        let mut archive = Archive::new(file);
+        for entry_res in archive.entries().expect("tar entries") {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let ok = entry
+                .path()
+                .ok()
+                .and_then(|p| p.extension().map(|e| e == "gz"))
+                .unwrap_or(false);
+            if !ok {
+                continue;
+            }
+            buf.clear();
+            let mut gz = GzDecoder::new(entry);
+            if gz.read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            chunks += 1;
+            let mut off = 0usize;
+            while off + V6_REC_BYTES <= buf.len() {
+                let rec = &buf[off..off + V6_REC_BYTES];
+                off += V6_REC_BYTES;
+                read_pos += 1;
+                if let Some(out) = encode_v6_v2(rec) {
+                    w.write_all(out.as_bytes()).expect("write v2");
+                    kept += 1;
+                    if kept % 1_000_000 == 0 {
+                        let dt = t0.elapsed().as_secs_f64();
+                        eprintln!(
+                            "lc02v2: chunks={chunks:>6} | read={read_pos:>9} | kept={kept:>9} | {:.0}k kept/s",
+                            kept as f64 / dt / 1000.0
+                        );
+                    }
+                }
+            }
+        }
+    }
+    w.flush().unwrap();
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "Done lc02v2: chunks={chunks} read={read_pos} kept={kept} in {dt:.2}s ({:.0}k kept/s) -> {}",
+        kept as f64 / dt.max(1e-6) / 1000.0,
+        out_path.display()
+    );
+}
+
 fn main() {
     assert_eq!(std::mem::size_of::<SoftPShardRecord>(), 648);
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 4 && args[1] == "--v2-shard" {
+        run_v2(&args[3..], Path::new(&args[2]));
+        return;
+    }
     if args.len() < 3 {
-        eprintln!("Usage: lc02pshard <in.tar> <out_dir> [max_pos=0] [max_chunks=0]");
+        eprintln!("Usage:");
+        eprintln!("  lc02pshard <in.tar> <out_dir> [max_pos=0] [max_chunks=0]");
+        eprintln!("  lc02pshard --v2-shard <out.v2shard> <in1.tar> [in2.tar ...]");
         std::process::exit(1);
     }
     let tar_path = &args[1];
