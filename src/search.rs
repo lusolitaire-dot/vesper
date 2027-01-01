@@ -759,27 +759,27 @@ pub struct SearchParams {
 impl Default for SearchParams {
     fn default() -> Self {
         SearchParams {
-            rfp_mult: 69,
+            rfp_mult: 70,
             rfp_improving: 39,
-            razor_mult: 451,
-            probcut_margin: 215,
-            qs_delta: 195,
-            futility_base: 94,
-            futility_mult: 108,
-            lmp_base: 348,
-            lmr_base: 112,
-            lmr_div: 199,
+            razor_mult: 422,
+            probcut_margin: 203,
+            qs_delta: 211,
+            futility_base: 88,
+            futility_mult: 105,
+            lmp_base: 347,
+            lmr_base: 108,
+            lmr_div: 206,
             nmp_base: 34,
-            asp_delta: 21,
+            asp_delta: 23,
             pol_scale: 0,
-            corr_scale: 86,
+            corr_scale: 90,
             nmp_div: 6,
-            nmp_eval_div: 156,
+            nmp_eval_div: 164,
             lmr_min_depth: 2,
             lmr_floor: 1,
             check_ext: 1,
             lmr_prune: 1,
-            cut_lmr: 2204,
+            cut_lmr: 2218,
             iir_cut: 1,
             cap_malus: 1,
             tt_eval: 0,
@@ -995,6 +995,7 @@ pub struct Searcher {
     cutoff_cnt: [u8; MAX_PLY],
 
     null_ply: usize,
+    min_nmp_ply: usize,
     prev_score: i32,
     finished_depth: i32,
     net: Option<eval::EvalCore>,
@@ -1063,6 +1064,7 @@ impl Searcher {
             ext_used: [0; MAX_PLY],
             cutoff_cnt: [0; MAX_PLY],
             null_ply: 0,
+            min_nmp_ply: 0,
             prev_score: 0,
             finished_depth: 0,
             net: None,
@@ -1134,6 +1136,7 @@ impl Searcher {
             ext_used: [0; MAX_PLY],
             cutoff_cnt: [0; MAX_PLY],
             null_ply: 0,
+            min_nmp_ply: 0,
             prev_score: 0,
             finished_depth: 0,
             net,
@@ -1232,6 +1235,7 @@ impl Searcher {
         self.start = Instant::now();
         self.stopped = false;
         self.null_ply = 0;
+        self.min_nmp_ply = 0;
         self.prev_score = 0;
         self.finished_depth = 0;
         self.best_move = Move::NULL;
@@ -2312,12 +2316,7 @@ impl Searcher {
         // `pol_scale=0` the per-node context is not built at all, so the
         // default build is bit-identical to the plain search.
         let policy_on = depth >= 6 && self.params.pol_scale != 0;
-        if in_check
-            && ((self.params.check_ext == 1 && (pv_node || depth < 4))
-                || (self.params.check_ext == 2 && pv_node))
-        {
-            depth += 1;
-        }
+        // Check extension is applied on safe (SEE >= 0) checking moves below (ext_used < 8).
         self.seldepth = self.seldepth.max(ply);
 
         let key = pos.zobrist;
@@ -2579,9 +2578,11 @@ impl Searcher {
             }
         }
 
-        // null move pruning
+        // null move pruning (block consecutive null->null; verify at depth >= 14)
         if !pv_node
             && !in_check
+            && ply >= self.min_nmp_ply
+            && (ply == 0 || self.move_stack[ply - 1].0 != 6)
             && depth >= 3
             && beta.abs() < TB_WIN_IN_MAX
             && excluded == Move::NULL
@@ -2606,7 +2607,21 @@ impl Searcher {
                 return 0;
             }
             if score >= beta {
-                return if score >= TB_WIN_IN_MAX { beta } else { score };
+                let ret = if score >= TB_WIN_IN_MAX { beta } else { score };
+                if depth >= 14 && self.min_nmp_ply == 0 {
+                    let verif_d = (depth - 1 - r).max(1);
+                    self.min_nmp_ply = ply + (3 * verif_d as usize) / 4;
+                    let v = self.negamax(pos, beta - 1, beta, verif_d, ply, Move::NULL, false, false);
+                    self.min_nmp_ply = 0;
+                    if self.stopped {
+                        return 0;
+                    }
+                    if v >= beta {
+                        return ret;
+                    }
+                } else {
+                    return ret;
+                }
             }
         }
 
@@ -2746,12 +2761,24 @@ impl Searcher {
                 continue;
             }
             let gives_check = pos.gives_check_fast(m, &check_sq, dc_cands);
+            let mut move_ext = if m == tt_move { extension } else { 0 };
+            if move_ext == 0
+                && gives_check
+                && self.params.check_ext != 0
+                && ((self.params.check_ext == 1 && (pv_node || depth < 4))
+                    || (self.params.check_ext == 2 && pv_node))
+                && self.ext_used[ply] < 8
+                && pos.see_ge(m, 0)
+            {
+                move_ext = 1;
+            }
+            let new_depth = depth - 1 + move_ext;
             pos.make_move(m);
             self.move_stack[ply] = (piece_before, m.to() as usize);
             move_count += 1;
             let saved_ext = self.ext_used[ply + 1];
-            if m == tt_move && extension != 0 {
-                self.ext_used[ply + 1] = self.ext_used[ply] + extension;
+            if move_ext != 0 {
+                self.ext_used[ply + 1] = self.ext_used[ply] + move_ext;
             }
             legal += 1;
             let root_nodes_before = if root { self.nodes } else { 0 };
@@ -3290,6 +3317,7 @@ impl Searcher {
             h.ext_used = [0; MAX_PLY];
             h.cutoff_cnt = [0; MAX_PLY];
             h.null_ply = 0;
+            h.min_nmp_ply = 0;
             h.killers = [[Move::NULL; 2]; MAX_PLY];
             h.move_stack = [(6, 0); MAX_PLY];
             h.root_searchmoves = self.root_searchmoves.clone();
