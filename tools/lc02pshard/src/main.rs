@@ -435,11 +435,12 @@ fn encode_v6_soft(rec: &[u8]) -> Option<(SoftPShardRecord, bool, usize, usize)> 
         out.from_slots[nm] = (f_sub * 64 + flip_from) as u16;
         out.to_slots[nm] = (t_sub * 64 + adj_to) as u16;
 
+        // Lc0 1858 map: code 0 = plain/knight promo, 1 = rook, 2 = bishop, 3 = queen.
         let pr_code: u8 = if m.is_promo() {
             match m.promo_pt() {
-                KNIGHT => 1,
+                ROOK => 1,
                 BISHOP => 2,
-                ROOK => 3,
+                QUEEN => 3,
                 _ => 0,
             }
         } else {
