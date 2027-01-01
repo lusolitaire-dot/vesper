@@ -1250,7 +1250,6 @@ impl Searcher {
         self.cutoff_cnt = [0; MAX_PLY];
         self.net = eval::snapshot();
         self.killers = [[Move::NULL; 2]; MAX_PLY];
-        self.last_game_score = INF;
         self.params.fill_lmr_table(&mut self.lmr_table);
         for i in 0..MAX_PLY {
             self.pv_len[i] = i;
@@ -1301,7 +1300,7 @@ impl Searcher {
                 if inc > 0.0 {
                     let base = avail / remaining + inc * 0.80;
                     soft = base.min(avail * 0.45).max(1.0);
-                    hard = (soft * 3.5).min(avail * 0.72).max(soft);
+                    hard = (soft * 4.5).min(avail * 0.80).max(soft);
                 } else {
                     let base = avail / remaining;
                     soft = base.min(avail * 0.08).max(1.0);
@@ -1793,11 +1792,7 @@ impl Searcher {
                     Some(&mut self.screlu_finny),
                 )
             };
-            let mut damped = if pos.halfmove > 20 {
-                pure_raw * (200 - pos.halfmove as i32) / 200
-            } else {
-                pure_raw
-            };
+            let mut damped = pure_raw * (200 - (pos.halfmove as i32).min(100)) / 200;
             if self.params.endgame_scale != 0 {
                 damped = damped * pos.endgame_scale_factor(damped) / 64;
             }
@@ -2445,7 +2440,7 @@ impl Searcher {
         }
 
         // Correction history: side-to-move pawn / split W+B non-pawn / 1+2-ply
-        // continuation bias, plus 50-move draw dampening when halfmove > 20.
+        // continuation bias, plus smooth 50-move draw dampening.
         // Note: materialize NNUE at internal non-check nodes even on TT hits so
         // `nnue_stack[ply]` stays warm for all child moves (1-ply 2-row delta
         // instead of forcing 15+ children to replay multi-ply chains).
@@ -2458,11 +2453,7 @@ impl Searcher {
                 Some(&mut self.finny),
                 Some(&mut self.screlu_finny),
             );
-            let mut damped = if pos.halfmove > 20 {
-                pure_raw * (200 - pos.halfmove as i32) / 200
-            } else {
-                pure_raw
-            };
+            let mut damped = pure_raw * (200 - (pos.halfmove as i32).min(100)) / 200;
             if self.params.endgame_scale != 0 {
                 damped = damped * pos.endgame_scale_factor(damped) / 64;
             }
@@ -3681,7 +3672,7 @@ impl Searcher {
                                 }
                                 let falling = (1.0 + drop_term).clamp(0.57, 1.70);
 
-                                scale = (node_tm * instability * falling).clamp(0.40, 2.60);
+                                scale = (node_tm * instability * falling).clamp(0.38, 3.20);
                             }
                             let hard_ms = self.hard.map_or(u128::MAX, |h| h.as_millis());
                             let adj_soft_ms = (((soft.as_millis() as f64) * scale) as u128).min(hard_ms);
@@ -3760,7 +3751,11 @@ impl Searcher {
         }
 
         if self.time_managed && best_score.abs() < MATE_IN_MAX {
-            self.last_game_score = best_score;
+            self.last_game_score = if self.last_game_score != INF && self.last_game_stm == Some(pos.stm) {
+                (self.last_game_score + best_score) / 2
+            } else {
+                best_score
+            };
             self.last_game_stm = Some(pos.stm);
         }
         (best, best_score)
