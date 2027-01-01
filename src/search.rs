@@ -989,8 +989,9 @@ pub struct Searcher {
     best_move: Move,
     best_score: i32,
     best_pv: Vec<Move>,
-    /// Singular extensions already used on the current line, per ply.
+    /// Double extensions already used on the current line, per ply.
     ext_used: [i32; MAX_PLY],
+    root_depth: usize,
     /// Count of beta cutoffs seen at each ply (Stockfish `cutoffCnt`).
     cutoff_cnt: [u8; MAX_PLY],
 
@@ -1062,6 +1063,7 @@ impl Searcher {
             best_score: -INF,
             best_pv: Vec::new(),
             ext_used: [0; MAX_PLY],
+            root_depth: 0,
             cutoff_cnt: [0; MAX_PLY],
             null_ply: 0,
             min_nmp_ply: 0,
@@ -1134,6 +1136,7 @@ impl Searcher {
             best_score: -INF,
             best_pv: Vec::new(),
             ext_used: [0; MAX_PLY],
+            root_depth: 0,
             cutoff_cnt: [0; MAX_PLY],
             null_ply: 0,
             min_nmp_ply: 0,
@@ -1243,6 +1246,7 @@ impl Searcher {
         self.best_pv.clear();
         self.root_nodes.fill(0);
         self.ext_used = [0; MAX_PLY];
+        self.root_depth = 0;
         self.cutoff_cnt = [0; MAX_PLY];
         self.net = eval::snapshot();
         self.killers = [[Move::NULL; 2]; MAX_PLY];
@@ -1733,6 +1737,14 @@ impl Searcher {
         if ply >= MAX_PLY - 2 {
             return eval::evaluate_with_finny(pos, self.net.as_ref(), Some(&mut self.finny), Some(&mut self.screlu_finny));
         }
+        if ply > 0 {
+            if pos.is_repetition(ply - self.null_ply, ply) || pos.is_insufficient_material() {
+                return 0;
+            }
+            if pos.halfmove >= 100 && !in_check {
+                return 0;
+            }
+        }
         self.seldepth = self.seldepth.max(ply);
 
         // TT probe & cutoff check FIRST so qsearch TT hits skip NNUE completely.
@@ -1759,7 +1771,7 @@ impl Searcher {
             }
         }
 
-        let (raw_eval, stand_pat) = if in_check {
+        let (raw_eval, mut stand_pat) = if in_check {
             (EVAL_NONE as i32, -INF)
         } else {
             let pure_raw = if let Some(e) = tt_entry {
@@ -1792,6 +1804,22 @@ impl Searcher {
             (pure_raw, self.adjust_eval_qsearch(pos, damped))
         };
 
+        if !in_check && self.params.tt_eval != 0 {
+            if let Some(e) = tt_entry {
+                let mut tts = e.score as i32;
+                if tts >= TB_WIN_IN_MAX {
+                    tts -= ply as i32;
+                } else if tts <= -TB_WIN_IN_MAX {
+                    tts += ply as i32;
+                }
+                if e.bound == BOUND_EXACT
+                    || (e.bound == BOUND_LOWER && tts > stand_pat)
+                    || (e.bound == BOUND_UPPER && tts < stand_pat)
+                {
+                    stand_pat = tts;
+                }
+            }
+        }
         if !in_check {
             if stand_pat >= beta {
                 return stand_pat;
@@ -1852,13 +1880,13 @@ impl Searcher {
                         }
                         if score > best {
                             best = score;
-                            best_move = tt_move;
                             if score > alpha {
+                                best_move = tt_move;
                                 alpha = score;
                                 if score >= beta {
-                                    let stored = if best >= MATE_IN_MAX {
+                                    let stored = if best >= TB_WIN_IN_MAX {
                                         best + ply as i32
-                                    } else if best <= -MATE_IN_MAX {
+                                    } else if best <= -TB_WIN_IN_MAX {
                                         best - ply as i32
                                     } else {
                                         best
@@ -2004,8 +2032,8 @@ impl Searcher {
 
                 if score > best {
                     best = score;
-                    best_move = m;
                     if score > alpha {
+                        best_move = m;
                         alpha = score;
                         if score >= beta {
                             break;
@@ -2021,11 +2049,10 @@ impl Searcher {
         // Store as a depth-0 entry so other move orders hit it.  Only store
         // when we actually searched something (not a pure stand-pat cutoff
         // handled above) to avoid polluting the table with static evals.
+        let _ = orig_alpha;
         if !self.stopped && (legal > 0 || in_check) {
             let bound = if best >= beta {
                 BOUND_LOWER
-            } else if best > orig_alpha {
-                BOUND_EXACT
             } else {
                 BOUND_UPPER
             };
@@ -2083,9 +2110,9 @@ impl Searcher {
             let prob_beta = beta + p.probcut_margin - 50 * (improving as i32);
             let tt_blocks = tt_entry.map_or(false, |e| {
                 let mut tts = e.score as i32;
-                if tts >= MATE_IN_MAX {
+                if tts >= TB_WIN_IN_MAX {
                     tts -= ply as i32;
-                } else if tts <= -MATE_IN_MAX {
+                } else if tts <= -TB_WIN_IN_MAX {
                     tts += ply as i32;
                 }
                 e.depth as i32 >= depth - 3 && tts < prob_beta
@@ -2113,6 +2140,8 @@ impl Searcher {
                     let piece_before = piece_type(pos.board[cm.from() as usize]);
                     pos.make_move(cm);
                     self.move_stack[ply] = (piece_before, cm.to() as usize);
+                    let saved_ext_pc = self.ext_used[ply + 1];
+                    self.ext_used[ply + 1] = self.ext_used[ply];
                     let legal_pc = !pos.in_check(pos.stm.flip());
                     let mut v = -INF;
                     if legal_pc {
@@ -2131,15 +2160,23 @@ impl Searcher {
                         }
                     }
                     pos.unmake_move(cm);
+                    self.ext_used[ply + 1] = saved_ext_pc;
                     if self.stopped {
                         return Some(0);
                     }
                     if v >= prob_beta {
                         if excluded == Move::NULL {
+                            let stored_v = if v >= TB_WIN_IN_MAX {
+                                v + ply as i32
+                            } else if v <= -TB_WIN_IN_MAX {
+                                v - ply as i32
+                            } else {
+                                v
+                            };
                             self.tt.store(
                                 key,
                                 cm,
-                                v,
+                                stored_v,
                                 tt_store_eval,
                                 depth - 3,
                                 BOUND_LOWER,
@@ -2316,7 +2353,7 @@ impl Searcher {
         // `pol_scale=0` the per-node context is not built at all, so the
         // default build is bit-identical to the plain search.
         let policy_on = depth >= 6 && self.params.pol_scale != 0;
-        // Check extension is applied on safe (SEE >= 0) checking moves below (ext_used < 8).
+        // Check extension is applied on safe (SEE >= 0) checking moves below (ply < 2 * root_depth).
         self.seldepth = self.seldepth.max(ply);
 
         let key = pos.zobrist;
@@ -2436,13 +2473,23 @@ impl Searcher {
         } else {
             (corrected_eval - raw_damped).abs()
         };
+        self.eval_stack[ply] = corrected_eval;
+        let improving = if in_check {
+            false
+        } else if ply >= 2 && self.eval_stack[ply - 2] != INF {
+            corrected_eval > self.eval_stack[ply - 2]
+        } else if ply >= 4 && self.eval_stack[ply - 4] != INF {
+            corrected_eval > self.eval_stack[ply - 4]
+        } else {
+            true
+        };
         let mut static_eval = corrected_eval;
         if !in_check && self.params.tt_eval != 0 {
             if let Some(e) = tt_entry {
                 let mut tts = e.score as i32;
-                if tts >= MATE_IN_MAX {
+                if tts >= TB_WIN_IN_MAX {
                     tts -= ply as i32;
-                } else if tts <= -MATE_IN_MAX {
+                } else if tts <= -TB_WIN_IN_MAX {
                     tts += ply as i32;
                 }
                 if e.bound == BOUND_EXACT
@@ -2453,79 +2500,12 @@ impl Searcher {
                 }
             }
         }
-        self.eval_stack[ply] = static_eval;
-        let improving = if in_check {
-            false
-        } else if ply >= 2 && self.eval_stack[ply - 2] != INF {
-            static_eval > self.eval_stack[ply - 2]
-        } else if ply >= 4 && self.eval_stack[ply - 4] != INF {
-            static_eval > self.eval_stack[ply - 4]
-        } else {
-            true
-        };
 
         // Internal iterative reduction: with no TT move to guide ordering, search
         // one ply shallower; the next iteration will have a hash move and reach
         // full depth. Never shorten a checking line (mate safety) or a leaf.
         if !root && (pv_node || (self.params.iir_cut != 0 && cut_node)) && !in_check && depth >= 4 && tt_move == Move::NULL {
             depth -= 1;
-        }
-
-        // Singular extension + multi-cut + negative extension (PV & non-PV,
-        // depth >= 7, Stockfish-style).
-        let mut extension = 0;
-        if !root
-            && excluded == Move::NULL
-            && !in_check
-            && depth >= 7
-            && tt_move != Move::NULL
-            && beta.abs() < MATE_IN_MAX
-        {
-            if let Some(e) = tt_entry {
-                if e.depth as i32 >= depth - 3
-                    && ((self.params.singular_bound != 0 && e.bound != BOUND_UPPER)
-                        || (self.params.singular_bound == 0 && e.bound & BOUND_LOWER != 0))
-                {
-                    let mut tt_score = e.score as i32;
-                    if tt_score >= MATE_IN_MAX {
-                        tt_score -= ply as i32;
-                    } else if tt_score <= -MATE_IN_MAX {
-                        tt_score += ply as i32;
-                    }
-                    if tt_score.abs() < MATE_IN_MAX {
-                        let singular_beta = tt_score - depth;
-                        let singular_depth = (depth - 1) / 2;
-                        let value = self.negamax(
-                            pos,
-                            singular_beta - 1,
-                            singular_beta,
-                            singular_depth,
-                            ply,
-                            tt_move,
-                            cut_node,
-                            false,
-                        );
-                        if self.stopped {
-                            return 0;
-                        }
-                        if value < singular_beta {
-                            extension = if self.params.sing_cap != 0 && self.ext_used[ply] > 0 {
-                                0
-                            } else if value < singular_beta - 25 && self.ext_used[ply] < 6 {
-                                2
-                            } else {
-                                1
-                            };
-                        } else if value >= beta && value.abs() < MATE_IN_MAX {
-                            return value;
-                        } else if tt_score >= beta {
-                            extension = -1;
-                        } else if cut_node {
-                            extension = -1;
-                        }
-                    }
-                }
-            }
         }
 
         // Reverse futility pruning (static null move pruning): widen margin
@@ -2595,14 +2575,17 @@ impl Searcher {
             }
             let saved_null = self.null_ply;
             let saved_ctx = self.move_stack[ply];
+            let saved_ext_nmp = self.ext_used[ply + 1];
             self.tt.prefetch(pos.key_after_null());
             self.move_stack[ply] = (6, 0);
+            self.ext_used[ply + 1] = self.ext_used[ply];
             pos.make_null_move();
             self.null_ply = ply + 1;
             let score = -self.search_child(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, !cut_node, false);
             self.null_ply = saved_null;
             pos.unmake_null_move();
             self.move_stack[ply] = saved_ctx;
+            self.ext_used[ply + 1] = saved_ext_nmp;
             if self.stopped {
                 return 0;
             }
@@ -2693,10 +2676,10 @@ impl Searcher {
             } else {
                 0
             };
-            let new_depth = depth - 1 + if m == tt_move { extension } else { 0 };
+            let base_new_depth = depth - 1;
             let next_mc = move_count + 1;
-            let prune_depth = if self.params.lmr_prune != 0 && new_depth >= 1 {
-                (new_depth - self.lmr_table[(new_depth as usize).min(63)][next_mc.min(63)] / 1024).max(0)
+            let prune_depth = if self.params.lmr_prune != 0 && base_new_depth >= 1 {
+                (base_new_depth - self.lmr_table[(base_new_depth as usize).min(63)][next_mc.min(63)] / 1024).max(0)
             } else {
                 depth
             };
@@ -2706,7 +2689,7 @@ impl Searcher {
             // `!pos.gives_check_fast(...)` via precomputed bitboards so pruned
             // moves skip `make_move`, `nnue::record_move`, and `unmake_move`.
             let bad_cap = picked.bad_cap;
-            if !root && !pv_node && !in_check && legal >= 1 && best > -MATE_IN_MAX {
+            if !root && !pv_node && !in_check && legal >= 1 && best > -MATE_IN_MAX && pos.has_non_pawn_material(pos.stm) {
                 let mut prune_now = false;
                 if is_quiet {
                     if depth <= 7 {
@@ -2756,30 +2739,87 @@ impl Searcher {
                 }
             }
 
-            self.tt.prefetch(pos.key_after(m));
             if !pos.is_legal_fast(m, pinned, in_check) {
                 continue;
             }
             let gives_check = pos.gives_check_fast(m, &check_sq, dc_cands);
-            let mut move_ext = if m == tt_move { extension } else { 0 };
+            let mut move_ext = 0;
+
+            // Singular extension + multi-cut + negative extension INSIDE the
+            // move loop on the legal TT move (AFTER RFP/Razoring/ProbCut/NMP!).
+            if !root
+                && m == tt_move
+                && excluded == Move::NULL
+                && !in_check
+                && depth >= 7
+                && ply < self.root_depth * 2
+                && beta.abs() < MATE_IN_MAX
+            {
+                if let Some(e) = tt_entry {
+                    if e.depth as i32 >= depth - 3
+                        && ((self.params.singular_bound != 0 && e.bound != BOUND_UPPER)
+                            || (self.params.singular_bound == 0 && e.bound & BOUND_LOWER != 0))
+                    {
+                        let mut tt_score = e.score as i32;
+                        if tt_score >= TB_WIN_IN_MAX {
+                            tt_score -= ply as i32;
+                        } else if tt_score <= -TB_WIN_IN_MAX {
+                            tt_score += ply as i32;
+                        }
+                        if tt_score.abs() < TB_WIN_IN_MAX {
+                            let singular_beta = tt_score - depth;
+                            let singular_depth = (depth - 1) / 2;
+                            let value = self.negamax(
+                                pos,
+                                singular_beta - 1,
+                                singular_beta,
+                                singular_depth,
+                                ply,
+                                tt_move,
+                                cut_node,
+                                false,
+                            );
+                            self.cutoff_cnt[ply + 1] = 0;
+                            if self.stopped {
+                                return 0;
+                            }
+                            if value < singular_beta {
+                                move_ext = if self.params.sing_cap != 0 && self.ext_used[ply] > 0 {
+                                    0
+                                } else if !pv_node && value < singular_beta - 25 && self.ext_used[ply] < 8 {
+                                    2
+                                } else {
+                                    1
+                                };
+                            } else if value >= beta && value.abs() < MATE_IN_MAX {
+                                return value;
+                            } else if tt_score >= beta {
+                                move_ext = -1;
+                            } else if cut_node {
+                                move_ext = -1;
+                            }
+                        }
+                    }
+                }
+            }
+
             if move_ext == 0
                 && gives_check
                 && self.params.check_ext != 0
-                && ((self.params.check_ext == 1 && (pv_node || depth < 4))
+                && ((self.params.check_ext == 1 && (pv_node || depth < 4 || (self.net.is_none() && depth <= 4)))
                     || (self.params.check_ext == 2 && pv_node))
-                && self.ext_used[ply] < 8
+                && ply < self.root_depth * 2
                 && pos.see_ge(m, 0)
             {
                 move_ext = 1;
             }
+            self.tt.prefetch(pos.key_after(m));
             let new_depth = depth - 1 + move_ext;
             pos.make_move(m);
             self.move_stack[ply] = (piece_before, m.to() as usize);
             move_count += 1;
             let saved_ext = self.ext_used[ply + 1];
-            if move_ext != 0 {
-                self.ext_used[ply + 1] = self.ext_used[ply] + move_ext;
-            }
+            self.ext_used[ply + 1] = self.ext_used[ply] + (move_ext == 2) as i32;
             legal += 1;
             let root_nodes_before = if root { self.nodes } else { 0 };
 
@@ -2890,11 +2930,11 @@ impl Searcher {
 
             if score > best {
                 best = score;
-                best_move = m;
-                if ply == 0 {
-                    self.root_partial_best = m;
-                }
                 if score > alpha {
+                    best_move = m;
+                    if ply == 0 {
+                        self.root_partial_best = m;
+                    }
                     alpha = score;
                     if pv_node {
                         self.pv[ply][ply] = m;
@@ -3032,6 +3072,7 @@ impl Searcher {
     }
 
     fn aspiration(&mut self, pos: &mut Position, depth: i32) -> i32 {
+        self.root_depth = depth.max(1) as usize;
         let mut delta = self.params.asp_delta;
         let (mut alpha, mut beta) = if depth >= 4 {
             (self.prev_score - delta, self.prev_score + delta)
@@ -3046,6 +3087,7 @@ impl Searcher {
                 return self.prev_score;
             }
             if score <= alpha {
+                self.root_partial_best = Move::NULL;
                 beta = (alpha + beta) / 2;
                 alpha = (score - delta).max(-INF);
                 delta += delta / 3 + 5;
@@ -3315,6 +3357,7 @@ impl Searcher {
             h.best_pv.clear();
             h.root_nodes.fill(0);
             h.ext_used = [0; MAX_PLY];
+            h.root_depth = 0;
             h.cutoff_cnt = [0; MAX_PLY];
             h.null_ply = 0;
             h.min_nmp_ply = 0;
@@ -3490,6 +3533,7 @@ impl Searcher {
 
         for depth in 1..=max_depth {
             let prev_best = best;
+            self.root_partial_best = Move::NULL;
             let (score, pv) = if mpv_k <= 1 {
                 self.root_excluded_len = 0;
                 let sc = self.aspiration(pos, depth as i32);
@@ -3520,6 +3564,7 @@ impl Searcher {
                 let mut lines: Vec<(i32, usize, Vec<Move>)> = Vec::with_capacity(mpv_k);
                 self.root_excluded_len = 0;
                 for _ in 0..mpv_k {
+                    self.root_depth = depth.max(1) as usize;
                     self.seldepth = 0;
                     let sc = self.negamax(pos, -INF, INF, depth as i32, 0, Move::NULL, false, root_ic);
                     if self.stopped {

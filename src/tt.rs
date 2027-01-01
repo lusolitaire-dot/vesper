@@ -223,9 +223,8 @@ impl TT {
                 // Preserve a significantly deeper same-generation entry unless
                 // the new bound is exact.
                 if !qsearch_only
-                    && entry.gen == cur_gen
                     && bound != BOUND_EXACT
-                    && depth + 3 < entry.depth as i32
+                    && depth + 3 + 2 * (tt_pv as i32) < entry.depth as i32
                 {
                     return;
                 }
