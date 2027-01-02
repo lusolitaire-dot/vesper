@@ -322,7 +322,9 @@ fn load_eval_path(path: &str) {
                 use std::io::Read;
                 let mut magic = [0u8; 8];
                 f.read_exact(&mut magic)?;
-                Ok(&magic == crate::v5::MAGIC || &magic == crate::v5::MAGIC_RES)
+                Ok(&magic == crate::v5::MAGIC
+                    || &magic == crate::v5::MAGIC_RES
+                    || &magic == crate::v5::MAGIC_V7)
             })
             .unwrap_or(false);
     if is_v5 {

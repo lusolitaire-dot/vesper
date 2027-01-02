@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 
 pub const MAGIC: &[u8; 8] = b"VESPER5\0";
 pub const MAGIC_RES: &[u8; 8] = b"VESP5R\0\0";
+pub const MAGIC_V7: &[u8; 8] = b"VESPER7\0";
 /// Exact unpadded byte size of Bullet `vesper-v5/v6` Deep-Head+PSQT (`quantised.bin`):
 /// l0w(7680*hl*i16) + l0b(hl*i16) + psqtw(7680*8*f32) + l1w(8*16*hl*f32) + l1b(8*16*f32)
 /// + l2w(8*32*32*f32) + l2b(8*32*f32) + l3w(8*32*f32) + l3b(8*f32).
@@ -38,9 +39,10 @@ pub const fn bullet_deep_psqt_bytes(hl: usize) -> usize {
 pub const BULLET_V5_PSQT_BYTES: usize = bullet_deep_psqt_bytes(768);
 pub const BULLET_V6_1024_PSQT_BYTES: usize = bullet_deep_psqt_bytes(1024);
 pub const INPUT_BUCKETS: usize = 10;
+pub const MAX_INPUT_BUCKETS: usize = 16;
 pub const INPUT_SIZE: usize = 768 * INPUT_BUCKETS; // 7680
 pub const OUTPUT_BUCKETS: usize = 8;
-pub const MAX_V5_HL: usize = 1024;
+pub const MAX_V5_HL: usize = 2048;
 pub const MAX_L1: usize = 32;
 pub const MAX_L2: usize = 64;
 
@@ -56,18 +58,34 @@ const BUCKET_LAYOUT: [usize; 32] = [
     9, 9, 9, 9,
 ];
 
-const fn make_bucket_table() -> [usize; 64] {
+/// Vesper v7 16-bucket HalfKAv2-style mirrored king layout:
+/// Ranks 1-2 have exact per-square resolution (8 buckets for castled/fianchetto king safety),
+/// Ranks 3-8 split flank (a-b) vs center (c-d) across 4 vertical bands (8 endgame/king-walk buckets).
+#[rustfmt::skip]
+const BUCKET_LAYOUT_16: [usize; 32] = [
+    0,  1,  2,  3,
+    4,  5,  6,  7,
+    8,  8,  9,  9,
+    10, 10, 11, 11,
+    12, 12, 13, 13,
+    12, 12, 13, 13,
+    14, 14, 15, 15,
+    14, 14, 15, 15,
+];
+
+const fn make_bucket_table(layout: &[usize; 32]) -> [usize; 64] {
     let file_map = [0usize, 1, 2, 3, 3, 2, 1, 0];
     let mut t = [0usize; 64];
     let mut sq = 0;
     while sq < 64 {
-        t[sq] = BUCKET_LAYOUT[(sq / 8) * 4 + file_map[sq % 8]];
+        t[sq] = layout[(sq / 8) * 4 + file_map[sq % 8]];
         sq += 1;
     }
     t
 }
 
-const BUCKET_TABLE: [usize; 64] = make_bucket_table();
+const BUCKET_TABLE: [usize; 64] = make_bucket_table(&BUCKET_LAYOUT);
+const BUCKET_TABLE_16: [usize; 64] = make_bucket_table(&BUCKET_LAYOUT_16);
 
 /// Stockfish-style 8-bit bitmask -> compacted non-zero chunk index lookup table
 /// for branchless sparse 4-byte SDOT L1 inference.
@@ -155,8 +173,8 @@ struct V5Scratch {
 }
 
 pub struct V5Finny {
-    entries: Box<[V5FinnyEntry]>, // 2 * 2 * INPUT_BUCKETS = 40
-    stack: Vec<V5Acc>,            // compact 4 KB/ply accumulator stack
+    entries: Box<[V5FinnyEntry]>, // 2 * 2 * MAX_INPUT_BUCKETS = 64
+    stack: Vec<V5Acc>,            // compact accumulator stack
     #[allow(dead_code)]
     scratch: Box<V5Scratch>,      // 64B-aligned L1H scratch (avoids stack frame & stack-probe loop)
     token: u64,                   // non-zero validity token stored in `pos.nnue_dirty[ply].v5_valid`
@@ -166,7 +184,7 @@ pub struct V5Finny {
 impl V5Finny {
     pub fn new() -> Self {
         Self {
-            entries: vec![V5FinnyEntry::empty(); 2 * 2 * INPUT_BUCKETS].into_boxed_slice(),
+            entries: vec![V5FinnyEntry::empty(); 2 * 2 * MAX_INPUT_BUCKETS].into_boxed_slice(),
             stack: vec![V5Acc::empty(); 136],
             scratch: Box::new(V5Scratch {
                 x_u32: [0; MAX_V5_HL / 4],
@@ -1183,13 +1201,21 @@ pub struct V5Net {
     pub hl: usize,
     pub l1: usize,
     pub l2: usize,
+    pub input_buckets: usize,
+    bucket_table: &'static [usize; 64],
     pub kind: V5Kind,
-    /// When true (v6-1024), L1's second half uses symmetric `min(x^2, 1.0)` instead of `screlu(x)`
+    /// When true (v6-1024 / v7), L1's second half uses symmetric `min(x^2, 1.0)` instead of `screlu(x)`
     /// so negative L1 pre-activations keep live gradients during training.
     pub sym_l1_sq: bool,
-    l0w: Vec<i16>,      // [INPUT_SIZE * hl]
+    /// When true (v7), L2 outputs dual `crelu(r2) || min(r2^2, 1.0)` (64 features -> L3),
+    /// eliminating L2 neuron death while doubling L3 expressivity at negligible cost.
+    pub dual_l2: bool,
+    /// When true (v7), L1 raw pre-activations add a learned linear skip `dot(r1, fc1_skip[bkt])`
+    /// directly to the final output (generalizing Stockfish's `fc0[15]` skip across all 16 lanes).
+    pub has_l1_skip: bool,
+    l0w: Vec<i16>,      // [input_size * hl]
     l0b: [i16; MAX_V5_HL],
-    psqt_w: Vec<i32>,   // [INPUT_SIZE * OUTPUT_BUCKETS] fixed-point (PSQT_Q = 65536) for BulletDeepPsqt
+    psqt_w: Vec<i32>,   // [input_size * OUTPUT_BUCKETS] fixed-point (PSQT_Q = 65536) for BulletDeepPsqt
     lin_w_q: Vec<i8>,   // [OUTPUT_BUCKETS * 2 * hl] (only for ResidualScrelu)
     lin_scale: [f32; OUTPUT_BUCKETS],
     fc1_w_q: Vec<i8>,   // [OUTPUT_BUCKETS * l1 * feat_dim] quantized i8
@@ -1197,13 +1223,14 @@ pub struct V5Net {
     fc1_w_col: Vec<i8>, // [OUTPUT_BUCKETS * (hl / 4) * 16 * 4] 4-byte column-packed for BulletDeepPsqt sparse SDOT
     fc1_scale: Vec<f32>,// [OUTPUT_BUCKETS * l1] dequant scale
     fc1_b: Vec<f32>,    // [OUTPUT_BUCKETS * l1]
+    fc1_skip: Vec<f32>, // [OUTPUT_BUCKETS * l1] linear skip weights (v7)
     fc2_w_t: Vec<f32>,  // [OUTPUT_BUCKETS * l2 * fc2_in]
     #[allow(dead_code)]
     fc2_w_q_col: Vec<i8>, // [OUTPUT_BUCKETS * 8 * 32 * 4] 4-byte column-packed i8 for BulletDeepPsqt SDOT L2
     #[allow(dead_code)]
     fc2_scale: Vec<f32>,  // [OUTPUT_BUCKETS * 32] per-output dequant scale for SDOT L2
     fc2_b: Vec<f32>,    // [OUTPUT_BUCKETS * l2]
-    fc3_w: Vec<f32>,    // [OUTPUT_BUCKETS * l2]
+    fc3_w: Vec<f32>,    // [OUTPUT_BUCKETS * (l2 or 2*l2)]
     fc3_b: [f32; OUTPUT_BUCKETS],
 }
 
@@ -1235,30 +1262,48 @@ impl V5Net {
         };
         const X_REAL_PER_UNIT: f32 = 512.0 / (255.0 * 255.0);
 
-        // Auto-detect Bullet `vesper-v5-768` / `vesper-v6-1024` Deep+PSQT quantised.bin by byte size.
-        let bullet_spec = if bytes.len() == BULLET_V5_PSQT_BYTES
+        // Auto-detect Bullet `vesper-v5-768` / `vesper-v6-1024` Deep+PSQT by byte size,
+        // or self-describing `VESPER7\0` Deep+PSQT (16hm / dual-L2 / L1-skip).
+        let deep_psqt_spec = if bytes.len() >= 32 && &bytes[0..8] == MAGIC_V7 {
+            let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
+            let hl = u32_at(8);
+            let l1 = u32_at(12);
+            let l2 = u32_at(16);
+            let ib = u32_at(20);
+            let ob = u32_at(24);
+            let flags = u32_at(28);
+            if hl == 0 || hl > MAX_V5_HL || hl % 64 != 0 {
+                return Err(format!("v7: unsupported hl={hl} (max {MAX_V5_HL}, multiple of 64)"));
+            }
+            if l1 != 16 || l2 != 32 || ob != OUTPUT_BUCKETS || (ib != 10 && ib != 16) {
+                return Err(format!("v7: unsupported shape (l1={l1}, l2={l2}, ib={ib}, ob={ob})"));
+            }
+            Some((32usize, hl, ib, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0))
+        } else if bytes.len() == BULLET_V5_PSQT_BYTES
             || bytes.len() == ((BULLET_V5_PSQT_BYTES + 63) & !63)
         {
-            Some((768usize, false))
+            Some((0usize, 768usize, 10usize, false, false, false))
         } else if bytes.len() == BULLET_V6_1024_PSQT_BYTES
             || bytes.len() == ((BULLET_V6_1024_PSQT_BYTES + 63) & !63)
         {
-            Some((1024usize, true))
+            Some((0usize, 1024usize, 10usize, true, false, false))
         } else {
             None
         };
-        if let Some((hl, sym_l1_sq)) = bullet_spec {
+        if let Some((start_off, hl, input_buckets, sym_l1_sq, dual_l2, has_l1_skip)) = deep_psqt_spec {
             let l1 = 16usize;
             let l2 = 32usize;
             let ob = OUTPUT_BUCKETS;
-            let mut off = 0usize;
-            let l0w_raw = read_i16s(INPUT_SIZE * hl, &mut off)?;
+            let inp_size = 768 * input_buckets;
+            let bucket_table = if input_buckets == 16 { &BUCKET_TABLE_16 } else { &BUCKET_TABLE };
+            let mut off = start_off;
+            let l0w_raw = read_i16s(inp_size * hl, &mut off)?;
             let l0b_v = read_i16s(hl, &mut off)?;
             // Interleave each L0 row and bias into 128-byte (64-i16) `[lo_32, hi_32]` tiles
             // so pairwise activation fetches both halves in a single Apple M6 cache line!
             let half = hl / 2;
-            let mut l0w = vec![0i16; INPUT_SIZE * hl];
-            for r in 0..INPUT_SIZE {
+            let mut l0w = vec![0i16; inp_size * hl];
+            for r in 0..inp_size {
                 let src = &l0w_raw[r * hl..(r + 1) * hl];
                 let dst = &mut l0w[r * hl..(r + 1) * hl];
                 let mut t = 0usize;
@@ -1277,15 +1322,20 @@ impl V5Net {
                     t += 32;
                 }
             }
-            let psqt_raw = read_f32s(INPUT_SIZE * ob, &mut off)?;
+            let psqt_raw = read_f32s(inp_size * ob, &mut off)?;
             let psqt_w: Vec<i32> = psqt_raw.into_iter().map(|v| (v * PSQT_Q).round() as i32).collect();
-            // Bullet `.transpose()` already stores l1w as row-major [ob * l1][hl],
-            // l2w as [ob * l2][2 * l1], l3w as [ob][l2].
+            // Row-major l1w [ob * l1][hl], l2w [ob * l2][2 * l1], l3w [ob][l2 or 2*l2].
             let l1w_raw = read_f32s(ob * l1 * hl, &mut off)?;
             let fc1_b = read_f32s(ob * l1, &mut off)?;
+            let fc1_skip = if has_l1_skip {
+                read_f32s(ob * l1, &mut off)?
+            } else {
+                Vec::new()
+            };
             let fc2_w_t = read_f32s(ob * l2 * (2 * l1), &mut off)?;
             let fc2_b = read_f32s(ob * l2, &mut off)?;
-            let fc3_w = read_f32s(ob * l2, &mut off)?;
+            let fc3_in = if dual_l2 { 2 * l2 } else { l2 };
+            let fc3_w = read_f32s(ob * fc3_in, &mut off)?;
             let fc3_b_v = read_f32s(ob, &mut off)?;
             let fc3_b: [f32; OUTPUT_BUCKETS] = fc3_b_v.try_into().unwrap();
 
@@ -1323,8 +1373,6 @@ impl V5Net {
             // Quantize fc2_w_t [ob][l2=32][fc2_in=32] to i8 per output neuron and pack into
             // two 16-output halves of 4-byte input-group blocks:
             //   [bkt][half in 0..2][g in 0..8][k in 0..16][t in 0..4] (1 KB/bucket)
-            // Processing 16 outputs at a time needs only 4 NEON accumulators (zero stack spills,
-            // zero callee-saved FP regs) and streams weights sequentially.
             let fc2_in = 2 * l1;
             let mut fc2_w_q_col = vec![0i8; ob * 2 * 8 * 16 * 4];
             let mut fc2_scale = vec![0.0f32; ob * l2];
@@ -1352,8 +1400,12 @@ impl V5Net {
                 hl,
                 l1,
                 l2,
+                input_buckets,
+                bucket_table,
                 kind: V5Kind::BulletDeepPsqt,
                 sym_l1_sq,
+                dual_l2,
+                has_l1_skip,
                 l0w,
                 l0b,
                 psqt_w,
@@ -1363,6 +1415,7 @@ impl V5Net {
                 fc1_w_col,
                 fc1_scale,
                 fc1_b,
+                fc1_skip,
                 fc2_w_t,
                 fc2_w_q_col,
                 fc2_scale,
@@ -1460,8 +1513,12 @@ impl V5Net {
             hl,
             l1,
             l2,
+            input_buckets: INPUT_BUCKETS,
+            bucket_table: &BUCKET_TABLE,
             kind,
             sym_l1_sq: false,
+            dual_l2: false,
+            has_l1_skip: false,
             l0w,
             l0b,
             psqt_w: Vec::new(),
@@ -1471,6 +1528,7 @@ impl V5Net {
             fc1_w_col: Vec::new(),
             fc1_scale,
             fc1_b,
+            fc1_skip: Vec::new(),
             fc2_w_t,
             fc2_w_q_col: Vec::new(),
             fc2_scale: Vec::new(),
@@ -1487,10 +1545,10 @@ impl V5Net {
         let ok = (ksq as usize) ^ (persp * 56);
         let mirror = ((ok & 7) > 3) as usize;
         let flip = if mirror != 0 { 7usize } else { 0usize };
-        let bucket = BUCKET_TABLE[ok];
+        let bucket = self.bucket_table[ok];
         let p_xor = (persp * 56) ^ flip;
         let base_bucket = bucket * 768;
-        let slot = (persp * 2 + mirror) * INPUT_BUCKETS + bucket;
+        let slot = (persp * 2 + mirror) * self.input_buckets + bucket;
         let fe = &mut entries[slot];
         if fe.generation != gen {
             fe.acc[..hl].copy_from_slice(&self.l0b[..hl]);
@@ -1605,10 +1663,10 @@ impl V5Net {
         let ok = (ksq as usize) ^ (persp * 56);
         let mirror = ((ok & 7) > 3) as usize;
         let flip = if mirror != 0 { 7usize } else { 0usize };
-        let bucket = BUCKET_TABLE[ok];
+        let bucket = self.bucket_table[ok];
         let p_xor = (persp * 56) ^ flip;
         let base_bucket = bucket * 768;
-        let slot = (persp * 2 + mirror) * INPUT_BUCKETS + bucket;
+        let slot = (persp * 2 + mirror) * self.input_buckets + bucket;
         let fe = &mut entries[slot];
         let cold = fe.generation != gen;
         let (mut pq0, mut pq1) = if cold {
@@ -1687,10 +1745,10 @@ impl V5Net {
     }
 
     #[inline]
-    fn feature(pc: u8, sq: u8, ksq: u8, persp: usize) -> usize {
+    fn feature(&self, pc: u8, sq: u8, ksq: u8, persp: usize) -> usize {
         let ok = (ksq as usize) ^ (persp * 56);
         let flip = if (ok & 7) > 3 { 7 } else { 0 };
-        let bucket = BUCKET_TABLE[ok];
+        let bucket = self.bucket_table[ok];
         let them = (piece_color(pc).idx() != persp) as usize;
         let pt = piece_type(pc);
         let osq = (sq as usize) ^ (persp * 56) ^ flip;
@@ -1782,7 +1840,7 @@ impl V5Net {
                     }
                     let ok_old = (anc_ksq[p] as usize) ^ (p * 56);
                     let ok_new = (king_sq[p] as usize) ^ (p * 56);
-                    BUCKET_TABLE[ok_old] == BUCKET_TABLE[ok_new]
+                    self.bucket_table[ok_old] == self.bucket_table[ok_new]
                         && ((ok_old & 7) > 3) == ((ok_new & 7) > 3)
                 };
                 let reuse = [can_inc(0), can_inc(1)];
@@ -1792,10 +1850,10 @@ impl V5Net {
                     let mut f_idx = [[0usize; 3]; 2];
                     for persp in 0..2 {
                         if reuse[persp] {
-                            f_idx[persp][0] = Self::feature(d.changes[0].0, d.changes[0].1, king_sq[persp], persp);
-                            f_idx[persp][1] = Self::feature(d.changes[1].0, d.changes[1].1, king_sq[persp], persp);
+                            f_idx[persp][0] = self.feature(d.changes[0].0, d.changes[0].1, king_sq[persp], persp);
+                            f_idx[persp][1] = self.feature(d.changes[1].0, d.changes[1].1, king_sq[persp], persp);
                             if !is_quiet {
-                                f_idx[persp][2] = Self::feature(d.changes[2].0, d.changes[2].1, king_sq[persp], persp);
+                                f_idx[persp][2] = self.feature(d.changes[2].0, d.changes[2].1, king_sq[persp], persp);
                             }
                         }
                     }
@@ -2002,7 +2060,7 @@ impl V5Net {
                     }
                     let ok_old = (anc_ksq[p] as usize) ^ (p * 56);
                     let ok_new = (king_sq[p] as usize) ^ (p * 56);
-                    BUCKET_TABLE[ok_old] == BUCKET_TABLE[ok_new]
+                    self.bucket_table[ok_old] == self.bucket_table[ok_new]
                         && ((ok_old & 7) > 3) == ((ok_new & 7) > 3)
                 };
                 let reuse = [can_inc_multi(0), can_inc_multi(1)];
@@ -2079,7 +2137,7 @@ impl V5Net {
                                     let mut pq1 = vld1q_s32(src.psqt[persp].as_ptr().add(4));
                                     for r in 0..raw_nr {
                                         let (pc, sq) = raw_rem[r];
-                                        let feat = Self::feature(pc, sq, ksq, persp);
+                                        let feat = self.feature(pc, sq, ksq, persp);
                                         *rem_ptrs.get_unchecked_mut(r) = l0_base.add(feat * hl);
                                         let pw = psqt_base.add(feat * OUTPUT_BUCKETS);
                                         pq0 = vsubq_s32(pq0, vld1q_s32(pw));
@@ -2087,7 +2145,7 @@ impl V5Net {
                                     }
                                     for a in 0..raw_na {
                                         let (pc, sq) = raw_add[a];
-                                        let feat = Self::feature(pc, sq, ksq, persp);
+                                        let feat = self.feature(pc, sq, ksq, persp);
                                         *add_ptrs.get_unchecked_mut(a) = l0_base.add(feat * hl);
                                         let pw = psqt_base.add(feat * OUTPUT_BUCKETS);
                                         pq0 = vaddq_s32(pq0, vld1q_s32(pw));
@@ -2190,11 +2248,11 @@ impl V5Net {
                             let ksq = king_sq[persp];
                             for r in 0..nr {
                                 let (pc, sq) = raw_rem[r];
-                                rems[r] = Self::feature(pc, sq, ksq, persp);
+                                rems[r] = self.feature(pc, sq, ksq, persp);
                             }
                             for a in 0..na {
                                 let (pc, sq) = raw_add[a];
-                                adds[a] = Self::feature(pc, sq, ksq, persp);
+                                adds[a] = self.feature(pc, sq, ksq, persp);
                             }
                             let mut ri = 0usize;
                             let mut ai = 0usize;
@@ -2421,6 +2479,15 @@ impl V5Net {
         let raw_2 = vfmaq_f32(vld1q_f32(b1.add(8)), vcvtq_f32_s32(a2), vld1q_f32(s1.add(8)));
         let raw_3 = vfmaq_f32(vld1q_f32(b1.add(12)), vcvtq_f32_s32(a3), vld1q_f32(s1.add(12)));
 
+        let l1_skip_val = if self.has_l1_skip {
+            let sk = self.fc1_skip.as_ptr().add(bkt * 16);
+            let s0 = vfmaq_f32(vmulq_f32(raw_0, vld1q_f32(sk)), raw_2, vld1q_f32(sk.add(8)));
+            let s1 = vfmaq_f32(vmulq_f32(raw_1, vld1q_f32(sk.add(4))), raw_3, vld1q_f32(sk.add(12)));
+            vaddvq_f32(vaddq_f32(s0, s1))
+        } else {
+            0.0
+        };
+
         let h1_0 = vminq_f32(vmaxq_f32(raw_0, zero), one);
         let h1_1 = vminq_f32(vmaxq_f32(raw_1, zero), one);
         let h1_2 = vminq_f32(vmaxq_f32(raw_2, zero), one);
@@ -2469,7 +2536,6 @@ impl V5Net {
         let w2_base = self.fc2_w_q_col.as_ptr().add(bkt * 1024);
         let b2 = self.fc2_b.as_ptr().add(bkt * 32);
         let s2 = self.fc2_scale.as_ptr().add(bkt * 32);
-        let w3 = self.fc3_w.as_ptr().add(bkt * 32);
 
         macro_rules! l2_l3_half {
             ($w2_ptr:expr, $off:expr) => {{
@@ -2504,20 +2570,39 @@ impl V5Net {
                 i1 = vaddq_s32(i1, j1);
                 i2 = vaddq_s32(i2, j2);
                 i3 = vaddq_s32(i3, j3);
-                let o0 = vminq_f32(vmaxq_f32(vfmaq_f32(vld1q_f32(b2.add($off)), vcvtq_f32_s32(i0), vld1q_f32(s2.add($off))), zero), one);
-                let o1 = vminq_f32(vmaxq_f32(vfmaq_f32(vld1q_f32(b2.add($off + 4)), vcvtq_f32_s32(i1), vld1q_f32(s2.add($off + 4))), zero), one);
-                let o2 = vminq_f32(vmaxq_f32(vfmaq_f32(vld1q_f32(b2.add($off + 8)), vcvtq_f32_s32(i2), vld1q_f32(s2.add($off + 8))), zero), one);
-                let o3 = vminq_f32(vmaxq_f32(vfmaq_f32(vld1q_f32(b2.add($off + 12)), vcvtq_f32_s32(i3), vld1q_f32(s2.add($off + 12))), zero), one);
-                let a = vfmaq_f32(vmulq_f32(vmulq_f32(o0, o0), vld1q_f32(w3.add($off))), vmulq_f32(o2, o2), vld1q_f32(w3.add($off + 8)));
-                let b = vfmaq_f32(vmulq_f32(vmulq_f32(o1, o1), vld1q_f32(w3.add($off + 4))), vmulq_f32(o3, o3), vld1q_f32(w3.add($off + 12)));
-                vaddq_f32(a, b)
+                let r0 = vfmaq_f32(vld1q_f32(b2.add($off)), vcvtq_f32_s32(i0), vld1q_f32(s2.add($off)));
+                let r1 = vfmaq_f32(vld1q_f32(b2.add($off + 4)), vcvtq_f32_s32(i1), vld1q_f32(s2.add($off + 4)));
+                let r2 = vfmaq_f32(vld1q_f32(b2.add($off + 8)), vcvtq_f32_s32(i2), vld1q_f32(s2.add($off + 8)));
+                let r3 = vfmaq_f32(vld1q_f32(b2.add($off + 12)), vcvtq_f32_s32(i3), vld1q_f32(s2.add($off + 12)));
+                let o0 = vminq_f32(vmaxq_f32(r0, zero), one);
+                let o1 = vminq_f32(vmaxq_f32(r1, zero), one);
+                let o2 = vminq_f32(vmaxq_f32(r2, zero), one);
+                let o3 = vminq_f32(vmaxq_f32(r3, zero), one);
+                if self.dual_l2 {
+                    let w3_c = self.fc3_w.as_ptr().add(bkt * 64 + $off);
+                    let w3_s = w3_c.add(32);
+                    let q0 = vminq_f32(vmulq_f32(r0, r0), one);
+                    let q1 = vminq_f32(vmulq_f32(r1, r1), one);
+                    let q2 = vminq_f32(vmulq_f32(r2, r2), one);
+                    let q3 = vminq_f32(vmulq_f32(r3, r3), one);
+                    let a = vfmaq_f32(vmulq_f32(o0, vld1q_f32(w3_c)), o2, vld1q_f32(w3_c.add(8)));
+                    let b = vfmaq_f32(vmulq_f32(o1, vld1q_f32(w3_c.add(4))), o3, vld1q_f32(w3_c.add(12)));
+                    let c = vfmaq_f32(vmulq_f32(q0, vld1q_f32(w3_s)), q2, vld1q_f32(w3_s.add(8)));
+                    let d = vfmaq_f32(vmulq_f32(q1, vld1q_f32(w3_s.add(4))), q3, vld1q_f32(w3_s.add(12)));
+                    vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d))
+                } else {
+                    let w3 = self.fc3_w.as_ptr().add(bkt * 32 + $off);
+                    let a = vfmaq_f32(vmulq_f32(vmulq_f32(o0, o0), vld1q_f32(w3)), vmulq_f32(o2, o2), vld1q_f32(w3.add(8)));
+                    let b = vfmaq_f32(vmulq_f32(vmulq_f32(o1, o1), vld1q_f32(w3.add(4))), vmulq_f32(o3, o3), vld1q_f32(w3.add(12)));
+                    vaddq_f32(a, b)
+                }
             }};
         }
 
         let acc0 = l2_l3_half!(w2_base, 0);
         let acc1 = l2_l3_half!(w2_base.add(512), 16);
 
-        let out = self.fc3_b[bkt] + psqt_diff + vaddvq_f32(vaddq_f32(acc0, acc1));
+        let out = self.fc3_b[bkt] + psqt_diff + l1_skip_val + vaddvq_f32(vaddq_f32(acc0, acc1));
         let scale = crate::screlu::SCRELU_SCALE.load(Ordering::Relaxed) as f32;
         (out * scale).round().clamp(-20_000.0, 20_000.0) as i32
     }
@@ -2617,6 +2702,15 @@ impl V5Net {
                 let b1 = self.fc1_b.as_ptr().add(bkt * 16);
                 let raw_lo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc_lo), _mm256_loadu_ps(s1), _mm256_loadu_ps(b1));
                 let raw_hi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc_hi), _mm256_loadu_ps(s1.add(8)), _mm256_loadu_ps(b1.add(8)));
+                let l1_skip_val = if self.has_l1_skip {
+                    let sk = self.fc1_skip.as_ptr().add(bkt * 16);
+                    let sk_sum = _mm256_fmadd_ps(raw_lo, _mm256_loadu_ps(sk), _mm256_mul_ps(raw_hi, _mm256_loadu_ps(sk.add(8))));
+                    let s4 = _mm_add_ps(_mm256_castps256_ps128(sk_sum), _mm256_extractf128_ps::<1>(sk_sum));
+                    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                    _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2)))
+                } else {
+                    0.0
+                };
                 let h1_lo = _mm256_min_ps(_mm256_max_ps(raw_lo, zero), one);
                 let h1_hi = _mm256_min_ps(_mm256_max_ps(raw_hi, zero), one);
                 let (sq_lo, sq_hi) = if self.sym_l1_sq {
@@ -2655,26 +2749,43 @@ impl V5Net {
 
                 let b2 = self.fc2_b.as_ptr().add(bkt * 32);
                 let s2 = self.fc2_scale.as_ptr().add(bkt * 32);
-                let mut o0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o0_i), _mm256_loadu_ps(s2), _mm256_loadu_ps(b2));
-                let mut o1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o1_i), _mm256_loadu_ps(s2.add(8)), _mm256_loadu_ps(b2.add(8)));
-                let mut o2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o2_i), _mm256_loadu_ps(s2.add(16)), _mm256_loadu_ps(b2.add(16)));
-                let mut o3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o3_i), _mm256_loadu_ps(s2.add(24)), _mm256_loadu_ps(b2.add(24)));
+                let r0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o0_i), _mm256_loadu_ps(s2), _mm256_loadu_ps(b2));
+                let r1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o1_i), _mm256_loadu_ps(s2.add(8)), _mm256_loadu_ps(b2.add(8)));
+                let r2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o2_i), _mm256_loadu_ps(s2.add(16)), _mm256_loadu_ps(b2.add(16)));
+                let r3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(o3_i), _mm256_loadu_ps(s2.add(24)), _mm256_loadu_ps(b2.add(24)));
 
-                o0 = _mm256_min_ps(_mm256_max_ps(o0, zero), one);
-                o1 = _mm256_min_ps(_mm256_max_ps(o1, zero), one);
-                o2 = _mm256_min_ps(_mm256_max_ps(o2, zero), one);
-                o3 = _mm256_min_ps(_mm256_max_ps(o3, zero), one);
-                let w3 = self.fc3_w.as_ptr().add(bkt * 32);
-                let mut sum = _mm256_mul_ps(_mm256_mul_ps(o0, o0), _mm256_loadu_ps(w3));
-                sum = _mm256_fmadd_ps(_mm256_mul_ps(o1, o1), _mm256_loadu_ps(w3.add(8)), sum);
-                sum = _mm256_fmadd_ps(_mm256_mul_ps(o2, o2), _mm256_loadu_ps(w3.add(16)), sum);
-                sum = _mm256_fmadd_ps(_mm256_mul_ps(o3, o3), _mm256_loadu_ps(w3.add(24)), sum);
+                let o0 = _mm256_min_ps(_mm256_max_ps(r0, zero), one);
+                let o1 = _mm256_min_ps(_mm256_max_ps(r1, zero), one);
+                let o2 = _mm256_min_ps(_mm256_max_ps(r2, zero), one);
+                let o3 = _mm256_min_ps(_mm256_max_ps(r3, zero), one);
+                let sum = if self.dual_l2 {
+                    let w3c = self.fc3_w.as_ptr().add(bkt * 64);
+                    let w3s = w3c.add(32);
+                    let q0 = _mm256_min_ps(_mm256_mul_ps(r0, r0), one);
+                    let q1 = _mm256_min_ps(_mm256_mul_ps(r1, r1), one);
+                    let q2 = _mm256_min_ps(_mm256_mul_ps(r2, r2), one);
+                    let q3 = _mm256_min_ps(_mm256_mul_ps(r3, r3), one);
+                    let mut s = _mm256_mul_ps(o0, _mm256_loadu_ps(w3c));
+                    s = _mm256_fmadd_ps(o1, _mm256_loadu_ps(w3c.add(8)), s);
+                    s = _mm256_fmadd_ps(o2, _mm256_loadu_ps(w3c.add(16)), s);
+                    s = _mm256_fmadd_ps(o3, _mm256_loadu_ps(w3c.add(24)), s);
+                    s = _mm256_fmadd_ps(q0, _mm256_loadu_ps(w3s), s);
+                    s = _mm256_fmadd_ps(q1, _mm256_loadu_ps(w3s.add(8)), s);
+                    s = _mm256_fmadd_ps(q2, _mm256_loadu_ps(w3s.add(16)), s);
+                    _mm256_fmadd_ps(q3, _mm256_loadu_ps(w3s.add(24)), s)
+                } else {
+                    let w3 = self.fc3_w.as_ptr().add(bkt * 32);
+                    let mut s = _mm256_mul_ps(_mm256_mul_ps(o0, o0), _mm256_loadu_ps(w3));
+                    s = _mm256_fmadd_ps(_mm256_mul_ps(o1, o1), _mm256_loadu_ps(w3.add(8)), s);
+                    s = _mm256_fmadd_ps(_mm256_mul_ps(o2, o2), _mm256_loadu_ps(w3.add(16)), s);
+                    _mm256_fmadd_ps(_mm256_mul_ps(o3, o3), _mm256_loadu_ps(w3.add(24)), s)
+                };
                 let hi128 = _mm256_extractf128_ps::<1>(sum);
                 let lo128 = _mm256_castps256_ps128(sum);
                 let s4 = _mm_add_ps(lo128, hi128);
                 let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
                 let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2));
-                let out = self.fc3_b[bkt] + psqt_diff + _mm_cvtss_f32(s1);
+                let out = self.fc3_b[bkt] + psqt_diff + l1_skip_val + _mm_cvtss_f32(s1);
                 let scale = crate::screlu::SCRELU_SCALE.load(Ordering::Relaxed) as f32;
                 return (out * scale).round().clamp(-20_000.0, 20_000.0) as i32;
             }
@@ -2733,6 +2844,9 @@ impl V5Net {
                 let acc = (dots[d] as f32) * self.fc1_scale[b1_off + idx] + self.fc1_b[b1_off + idx];
                 let c = acc.clamp(0.0, 1.0);
                 if self.kind == V5Kind::BulletDeepPsqt {
+                    if self.has_l1_skip {
+                        skip += acc * self.fc1_skip[b1_off + idx];
+                    }
                     h1[idx] = c;
                     h1[l1 + idx] = if self.sym_l1_sq { (acc * acc).min(1.0) } else { c * c };
                 } else {
@@ -2745,8 +2859,8 @@ impl V5Net {
             j += 4;
         }
 
-        // Layer 2: [fc2_in] -> [l2] + SCReLU
-        let mut h2 = [0.0f32; MAX_L2];
+        // Layer 2: [fc2_in] -> [l2] + SCReLU (or dual crelu||sym_sq for v7)
+        let mut h2 = [0.0f32; 2 * MAX_L2];
         let b2_off = bkt * l2;
         for k in 0..l2 {
             let w = &self.fc2_w_t[(b2_off + k) * fc2_in..(b2_off + k + 1) * fc2_in];
@@ -2755,13 +2869,19 @@ impl V5Net {
                 acc += h1[jj] * w[jj];
             }
             let c = acc.clamp(0.0, 1.0);
-            h2[k] = c * c;
+            if self.dual_l2 {
+                h2[k] = c;
+                h2[l2 + k] = (acc * acc).min(1.0);
+            } else {
+                h2[k] = c * c;
+            }
         }
 
-        // Output layer: [l2] -> 1 + skip
-        let w3 = &self.fc3_w[b2_off..b2_off + l2];
+        // Output layer: [l2 or 2*l2] -> 1 + skip
+        let fc3_in = if self.dual_l2 { 2 * l2 } else { l2 };
+        let w3 = &self.fc3_w[bkt * fc3_in..(bkt + 1) * fc3_in];
         let mut out = self.fc3_b[bkt] + skip;
-        for k in 0..l2 {
+        for k in 0..fc3_in {
             out += h2[k] * w3[k];
         }
         let scale = crate::screlu::SCRELU_SCALE.load(Ordering::Relaxed) as f32;
@@ -2785,7 +2905,8 @@ pub fn is_v5_size(len: u64) -> bool {
 
 pub fn is_v5_file(bytes: &[u8]) -> bool {
     is_v5_size(bytes.len() as u64)
-        || (bytes.len() >= 24 && (&bytes[0..8] == MAGIC || &bytes[0..8] == MAGIC_RES))
+        || (bytes.len() >= 24
+            && (&bytes[0..8] == MAGIC || &bytes[0..8] == MAGIC_RES || &bytes[0..8] == MAGIC_V7))
 }
 
 pub fn load_bytes(bytes: &[u8]) -> Result<(usize, usize, usize), String> {
