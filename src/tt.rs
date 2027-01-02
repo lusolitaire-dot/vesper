@@ -98,59 +98,104 @@ impl TT {
         self.buckets.len()
     }
 
+    /// Returns `(buckets_ptr, bucket_count)` for lock-free direct probing without
+    /// chasing `Arc<TT>` on every node. Callers must keep the owning `Arc<TT>` alive.
+    #[inline(always)]
+    pub fn raw_table(&self) -> (*const Bucket, usize) {
+        (self.buckets.as_ptr(), self.buckets.len())
+    }
+
+    /// Lemire's 128-bit multiply-high fast-range map: exact uniform index into
+    /// `[0, len)` in a single `umulh`/`mul` instruction with no division and no
+    /// power-of-two memory rounding.
+    #[inline(always)]
+    fn index_raw(len: usize, key: u64) -> usize {
+        (((key as u128) * (len as u128)) >> 64) as usize
+    }
+
     /// Lemire's 128-bit multiply-high fast-range map: exact uniform index into
     /// `[0, buckets.len())` in a single `umulh`/`mul` instruction with no division
     /// and no power-of-two memory rounding.
     #[inline(always)]
     fn index(&self, key: u64) -> usize {
-        (((key as u128) * (self.buckets.len() as u128)) >> 64) as usize
+        Self::index_raw(self.buckets.len(), key)
+    }
+
+    /// # Safety
+    /// `(ptr, len)` must come from `TT::raw_table` of a live `TT`.
+    #[inline(always)]
+    pub unsafe fn prefetch_raw(ptr: *const Bucket, len: usize, key: u64) {
+        let p = ptr.add(Self::index_raw(len, key)) as *const u8;
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, readonly, preserves_flags));
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0);
+        let _ = p;
     }
 
     #[inline]
     pub fn prefetch(&self, key: u64) {
-        let ptr = unsafe { self.buckets.as_ptr().add(self.index(key)) as *const u8 };
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
-        }
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
-        }
-        let _ = ptr;
+        unsafe { Self::prefetch_raw(self.buckets.as_ptr(), self.buckets.len(), key) }
     }
 
-    #[inline]
-    pub fn probe(&self, key: u64) -> Option<Entry> {
-        let idx = self.index(key);
-        // SAFETY: Lemire multiply-high guarantees `idx < self.buckets.len()`.
-        let bucket = unsafe { self.buckets.get_unchecked(idx) };
-        // Branchless 4-slot scan: all 4 entries share a single 64B half-cache-line.
-        // Loading all 4 slots in parallel and selecting with `csel` eliminates the
-        // 8 unpredictable per-probe branches (`cbz` + `b.eq` x 4).
-        let d3 = bucket.entries[3].data.load(Ordering::Relaxed);
-        let k3 = bucket.entries[3].key_xor.load(Ordering::Relaxed);
-        let d2 = bucket.entries[2].data.load(Ordering::Relaxed);
-        let k2 = bucket.entries[2].key_xor.load(Ordering::Relaxed);
-        let d1 = bucket.entries[1].data.load(Ordering::Relaxed);
-        let k1 = bucket.entries[1].key_xor.load(Ordering::Relaxed);
-        let d0 = bucket.entries[0].data.load(Ordering::Relaxed);
-        let k0 = bucket.entries[0].key_xor.load(Ordering::Relaxed);
+    /// # Safety
+    /// `(ptr, len)` must come from `TT::raw_table` of a live `TT`.
+    #[inline(always)]
+    pub unsafe fn probe_raw(ptr: *const Bucket, len: usize, key: u64) -> Option<Entry> {
+        let bucket = &*ptr.add(Self::index_raw(len, key));
+        // Load all 4 `(key_xor, data)` pairs via 4 `ldp` instructions on ARM64
+        // (each 64-bit aligned half is single-copy atomic under FEAT_LSE2), and
+        // select with branchless `csel` matching slot priority `0 > 1 > 2 > 3`.
+        #[cfg(target_arch = "aarch64")]
+        let (k0, d0, k1, d1, k2, d2, k3, d3) = {
+            let p = bucket.entries.as_ptr() as *const u64;
+            let (k0, d0, k1, d1, k2, d2, k3, d3): (u64, u64, u64, u64, u64, u64, u64, u64);
+            std::arch::asm!(
+                "ldp {k0}, {d0}, [{p}]",
+                "ldp {k1}, {d1}, [{p}, #16]",
+                "ldp {k2}, {d2}, [{p}, #32]",
+                "ldp {k3}, {d3}, [{p}, #48]",
+                p = in(reg) p,
+                k0 = out(reg) k0, d0 = out(reg) d0,
+                k1 = out(reg) k1, d1 = out(reg) d1,
+                k2 = out(reg) k2, d2 = out(reg) d2,
+                k3 = out(reg) k3, d3 = out(reg) d3,
+                options(nostack, readonly, preserves_flags),
+            );
+            (k0, d0, k1, d1, k2, d2, k3, d3)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let (k0, d0, k1, d1, k2, d2, k3, d3) = (
+            bucket.entries[0].key_xor.load(Ordering::Relaxed),
+            bucket.entries[0].data.load(Ordering::Relaxed),
+            bucket.entries[1].key_xor.load(Ordering::Relaxed),
+            bucket.entries[1].data.load(Ordering::Relaxed),
+            bucket.entries[2].key_xor.load(Ordering::Relaxed),
+            bucket.entries[2].data.load(Ordering::Relaxed),
+            bucket.entries[3].key_xor.load(Ordering::Relaxed),
+            bucket.entries[3].data.load(Ordering::Relaxed),
+        );
 
-        let m3 = ((d3 != 0) & ((k3 ^ d3) == key)) as u64;
-        let m2 = ((d2 != 0) & ((k2 ^ d2) == key)) as u64;
-        let m1 = ((d1 != 0) & ((k1 ^ d1) == key)) as u64;
-        let m0 = ((d0 != 0) & ((k0 ^ d0) == key)) as u64;
-
-        let h3 = d3 & m3.wrapping_neg();
-        let h2 = (d2 & m2.wrapping_neg()) | (h3 & m2.wrapping_sub(1));
-        let h1 = (d1 & m1.wrapping_neg()) | (h2 & m1.wrapping_sub(1));
-        let hit = (d0 & m0.wrapping_neg()) | (h1 & m0.wrapping_sub(1));
+        let mut hit = if d3 != 0 && (k3 ^ d3) == key { d3 } else { 0 };
+        if d2 != 0 && (k2 ^ d2) == key {
+            hit = d2;
+        }
+        if d1 != 0 && (k1 ^ d1) == key {
+            hit = d1;
+        }
+        if d0 != 0 && (k0 ^ d0) == key {
+            hit = d0;
+        }
         if hit != 0 {
             Some(Entry::unpack(hit))
         } else {
             None
         }
+    }
+
+    #[inline]
+    pub fn probe(&self, key: u64) -> Option<Entry> {
+        unsafe { Self::probe_raw(self.buckets.as_ptr(), self.buckets.len(), key) }
     }
 
     #[inline]
@@ -207,41 +252,43 @@ impl TT {
         let mut old_entry = Entry::default();
 
         for (i, e) in bucket.entries.iter().enumerate() {
+            let k = e.key_xor.load(Ordering::Relaxed);
             let d = e.data.load(Ordering::Relaxed);
             if d == 0 {
                 replace = i;
                 found = true;
                 break;
             }
-            let entry = Entry::unpack(d);
-            if (e.key_xor.load(Ordering::Relaxed) ^ d) == key {
+            let e_depth = (d >> 48) as u8 as i8;
+            if (k ^ d) == key {
                 // A qsearch store must not evict a deep main-search entry
                 // for the same key.
-                if qsearch_only && entry.depth > 1 {
+                if qsearch_only && e_depth > 1 {
                     return;
                 }
                 // Preserve a significantly deeper same-generation entry unless
                 // the new bound is exact.
                 if !qsearch_only
                     && bound != BOUND_EXACT
-                    && depth + 3 + 2 * (tt_pv as i32) < entry.depth as i32
+                    && depth + 3 + 2 * (tt_pv as i32) < e_depth as i32
                 {
                     return;
                 }
                 replace = i;
                 found = true;
                 same_key = true;
-                old_entry = entry;
+                old_entry = Entry::unpack(d);
                 break;
             }
             // Qsearch stores may only evict slots at depth <= 1; deeper
             // main-search entries are protected.
-            if qsearch_only && entry.depth > 1 {
+            if qsearch_only && e_depth > 1 {
                 continue;
             }
             // Stockfish-style relative-age replacement: evict shallowest / oldest.
-            let age_diff = cur_gen.wrapping_sub(entry.gen) & 0x1F;
-            let value = entry.depth as i32 - 8 * (age_diff as i32);
+            let e_gen = (d >> 59) as u8;
+            let age_diff = cur_gen.wrapping_sub(e_gen) & 0x1F;
+            let value = e_depth as i32 - 8 * (age_diff as i32);
             if value < worst {
                 worst = value;
                 replace = i;

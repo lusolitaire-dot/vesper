@@ -65,30 +65,33 @@ struct PickedMove {
     has_quiet_stats: bool,
 }
 
+#[repr(C)]
 struct MovePicker {
+    // Hot control & cursor fields packed into the first 128B Apple M6 cache line
+    // so TT-cutoff nodes touch only 1 cache line instead of 8 scattered lines.
     tt_move: Move,
     excluded: Move,
+    yielded_killers: [Move; 2],
+    stage: u8,
     in_check: bool,
     skip_quiets: bool,
-    stage: u8,
-    /// Shared capture buffer: good captures grow upward `0..good_n`,
-    /// bad captures grow downward `bad_lo..96` (max legal captures in chess <= 74).
-    caps: [std::mem::MaybeUninit<(i32, Move, bool)>; 96],
+    threats_ready: bool,
+    yielded_killers_n: u8,
+    killer_idx: u8,
     good_n: usize,
     good_i: usize,
     bad_lo: usize,
     bad_i: usize,
+    quiets_n: usize,
+    quiets_i: usize,
+    threats: (Bitboard, Bitboard, Bitboard),
+    /// Shared capture buffer: good captures grow upward `0..good_n`,
+    /// bad captures grow downward `bad_lo..96` (max legal captures in chess <= 74).
+    caps: [std::mem::MaybeUninit<(i32, Move, bool)>; 96],
     /// Split quiet buffers (max legal moves in any chess position is 218):
     /// contiguous `i32` scores (`4x` denser cache lines for selection scan) + 8-byte payload.
     quiet_sc: [std::mem::MaybeUninit<i32>; 218],
     quiet_data: [std::mem::MaybeUninit<QuietData>; 218],
-    quiets_n: usize,
-    quiets_i: usize,
-    killer_idx: usize,
-    yielded_killers: [Move; 3],
-    yielded_killers_n: usize,
-    threats: (Bitboard, Bitboard, Bitboard),
-    threats_ready: bool,
 }
 
 #[inline]
@@ -146,24 +149,24 @@ impl MovePicker {
         MovePicker {
             tt_move,
             excluded,
+            yielded_killers: [Move::NULL; 2],
+            stage: 0,
             in_check,
             skip_quiets: false,
-            stage: 0,
-            // SAFETY: MaybeUninit arrays need no initialisation.
-            caps: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            threats_ready: false,
+            yielded_killers_n: 0,
+            killer_idx: 0,
             good_n: 0,
             good_i: 0,
             bad_lo: 96,
             bad_i: 96,
-            quiet_sc: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            quiet_data: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             quiets_n: 0,
             quiets_i: 0,
-            killer_idx: 0,
-            yielded_killers: [Move::NULL; 3],
-            yielded_killers_n: 0,
             threats: (0, 0, 0),
-            threats_ready: false,
+            // SAFETY: MaybeUninit arrays need no initialisation.
+            caps: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            quiet_sc: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            quiet_data: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
         }
     }
 
@@ -242,35 +245,73 @@ impl MovePicker {
                 #[cfg(target_arch = "aarch64")]
                 {
                     let len = end - start;
-                    if len >= 12 {
+                    if len >= 8 {
                         use std::arch::aarch64::*;
                         let p = sc_ptr.add(start);
+                        // 1-pass NEON argmax (8-wide unrolled): tracks `(best_score, best_idx)`
+                        // in one memory sweep with zero second-pass linear scan, preserving
+                        // exact lowest-index tie-breaking via strict `>` (`vcgtq_s32`).
+                        let init0: [u32; 4] = [0, 1, 2, 3];
+                        let init1: [u32; 4] = [4, 5, 6, 7];
                         let mut v0 = vld1q_s32(p);
                         let mut v1 = vld1q_s32(p.add(4));
+                        let mut i0 = vld1q_u32(init0.as_ptr());
+                        let mut i1 = vld1q_u32(init1.as_ptr());
+                        let step = vdupq_n_u32(8);
+                        let mut c0 = vaddq_u32(i0, step);
+                        let mut c1 = vaddq_u32(i1, step);
                         let mut k = 8usize;
                         while k + 7 < len {
-                            v0 = vmaxq_s32(v0, vld1q_s32(p.add(k)));
-                            v1 = vmaxq_s32(v1, vld1q_s32(p.add(k + 4)));
+                            let w0 = vld1q_s32(p.add(k));
+                            let w1 = vld1q_s32(p.add(k + 4));
+                            let g0 = vcgtq_s32(w0, v0);
+                            let g1 = vcgtq_s32(w1, v1);
+                            v0 = vbslq_s32(g0, w0, v0);
+                            v1 = vbslq_s32(g1, w1, v1);
+                            i0 = vbslq_u32(g0, c0, i0);
+                            i1 = vbslq_u32(g1, c1, i1);
+                            c0 = vaddq_u32(c0, step);
+                            c1 = vaddq_u32(c1, step);
                             k += 8;
                         }
                         if k + 3 < len {
-                            v0 = vmaxq_s32(v0, vld1q_s32(p.add(k)));
+                            let w0 = vld1q_s32(p.add(k));
+                            let g0 = vcgtq_s32(w0, v0);
+                            v0 = vbslq_s32(g0, w0, v0);
+                            i0 = vbslq_u32(g0, c0, i0);
                             k += 4;
                         }
-                        let mut bs = vmaxvq_s32(vmaxq_s32(v0, v1));
+                        let gt = vcgtq_s32(v1, v0);
+                        let eq = vceqq_s32(v1, v0);
+                        let lt_i = vcltq_u32(i1, i0);
+                        let take1 = vorrq_u32(gt, vandq_u32(eq, lt_i));
+                        let best_v = vbslq_s32(take1, v1, v0);
+                        let best_i = vbslq_u32(take1, i1, i0);
+                        let mut vs = [0i32; 4];
+                        let mut is = [0u32; 4];
+                        vst1q_s32(vs.as_mut_ptr(), best_v);
+                        vst1q_u32(is.as_mut_ptr(), best_i);
+                        // Branchless 4-lane tie-breaking reduction: max legal moves = 218 < 256,
+                        // so packing `(score << 8) | (255 - idx)` orders higher score first and
+                        // lower index first on ties with zero branches.
+                        let mut bk = ((vs[0] as i64) << 8) | (255 - is[0] as i64);
+                        for lane in 1..4 {
+                            let key = ((vs[lane] as i64) << 8) | (255 - is[lane] as i64);
+                            if key > bk {
+                                bk = key;
+                            }
+                        }
+                        let mut bs = (bk >> 8) as i32;
+                        let mut bi_rel = (255 - (bk & 0xFF)) as u32;
                         while k < len {
                             let s = *p.add(k);
                             if s > bs {
                                 bs = s;
+                                bi_rel = k as u32;
                             }
                             k += 1;
                         }
-                        // Find first index matching `bs` (100% bit-exact tie-breaking).
-                        let mut j = 0usize;
-                        while *p.add(j) != bs {
-                            j += 1;
-                        }
-                        start + j
+                        start + bi_rel as usize
                     } else {
                         let mut bi = start;
                         let mut bs = *sc_ptr.add(start);
@@ -308,6 +349,76 @@ impl MovePicker {
         }
     }
 
+    #[inline(always)]
+    fn resolve_and_prefetch_quiet_slices(
+        searcher: &Searcher,
+        pos: &Position,
+        ply: usize,
+    ) -> [*const i16; 6] {
+        static ZERO_CH: [[i16; 64]; 6] = [[0; 64]; 6];
+        let zero_ptr = ZERO_CH.as_ptr() as *const i16;
+        let pawn_ptr =
+            unsafe { searcher.pawn_hist.get_unchecked((pos.pawn_key as usize) & 511) }.as_ptr()
+                as *const i16;
+        let t1_ptr = if ply >= 1 && unsafe { searcher.move_stack.get_unchecked(ply - 1).0 } < 6 {
+            let (pp, pt) = unsafe { *searcher.move_stack.get_unchecked(ply - 1) };
+            unsafe { searcher.cont_hist.get_unchecked(pp as usize).get_unchecked(pt as usize) }
+                .as_ptr() as *const i16
+        } else {
+            zero_ptr
+        };
+        let t2_ptr = if ply >= 2 && unsafe { searcher.move_stack.get_unchecked(ply - 2).0 } < 6 {
+            let (pp, pt) = unsafe { *searcher.move_stack.get_unchecked(ply - 2) };
+            unsafe { searcher.cont2_hist.get_unchecked(pp as usize).get_unchecked(pt as usize) }
+                .as_ptr() as *const i16
+        } else {
+            zero_ptr
+        };
+        let t3_ptr = if ply >= 3 && unsafe { searcher.move_stack.get_unchecked(ply - 3).0 } < 6 {
+            let (pp, pt) = unsafe { *searcher.move_stack.get_unchecked(ply - 3) };
+            unsafe { searcher.cont3_hist.get_unchecked(pp as usize).get_unchecked(pt as usize) }
+                .as_ptr() as *const i16
+        } else {
+            zero_ptr
+        };
+        let t4_ptr = if ply >= 4 && unsafe { searcher.move_stack.get_unchecked(ply - 4).0 } < 6 {
+            let (pp, pt) = unsafe { *searcher.move_stack.get_unchecked(ply - 4) };
+            unsafe { searcher.cont4_hist.get_unchecked(pp as usize).get_unchecked(pt as usize) }
+                .as_ptr() as *const i16
+        } else {
+            zero_ptr
+        };
+        let t6_ptr = if ply >= 6 && unsafe { searcher.move_stack.get_unchecked(ply - 6).0 } < 6 {
+            let (pp, pt) = unsafe { *searcher.move_stack.get_unchecked(ply - 6) };
+            unsafe { searcher.cont6_hist.get_unchecked(pp as usize).get_unchecked(pt as usize) }
+                .as_ptr() as *const i16
+        } else {
+            zero_ptr
+        };
+        let slices = [pawn_ptr, t1_ptr, t2_ptr, t3_ptr, t4_ptr, t6_ptr];
+        // Prefetch all 6 Apple M6 128B lines of each non-zero 768B slice BEFORE
+        // `generate_quiets()` / `generate_evasions()` + `opponent_threats()` so
+        // L2/SLC latency fully overlaps with move generation.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            for p in slices {
+                if p != zero_ptr {
+                    std::arch::asm!(
+                        "prfm pldl1keep, [{p}]",
+                        "prfm pldl1keep, [{p}, #128]",
+                        "prfm pldl1keep, [{p}, #256]",
+                        "prfm pldl1keep, [{p}, #384]",
+                        "prfm pldl1keep, [{p}, #512]",
+                        "prfm pldl1keep, [{p}, #640]",
+                        p = in(reg) p,
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
+            }
+        }
+        slices
+    }
+
     fn score_quiet_list(
         &mut self,
         searcher: &Searcher,
@@ -315,85 +426,55 @@ impl MovePicker {
         ply: usize,
         qml: &MoveList,
         checks: &[Bitboard; 6],
-        skip: &[Move],
+        skip0: Move,
+        skip1: Move,
         boost_killers: bool,
+        pol_on: bool,
+        slices: [*const i16; 6],
     ) {
-        static ZERO_CH: [[i16; 64]; 6] = [[0; 64]; 6];
-        if qml.len == 0 {
+        let qlen = qml.len.min(256);
+        if qlen == 0 {
             return;
         }
         let c = pos.stm.idx();
-        let pawn_slice = &searcher.pawn_hist[(pos.pawn_key as usize) & 511];
-        let t1 = if ply >= 1 && searcher.move_stack[ply - 1].0 < 6 {
-            let (pp, pt) = searcher.move_stack[ply - 1];
-            &searcher.cont_hist[pp][pt]
-        } else {
-            &ZERO_CH
-        };
-        let t2 = if ply >= 2 && searcher.move_stack[ply - 2].0 < 6 {
-            let (pp, pt) = searcher.move_stack[ply - 2];
-            &searcher.cont2_hist[pp][pt]
-        } else {
-            &ZERO_CH
-        };
-        let t3 = if ply >= 3 && searcher.move_stack[ply - 3].0 < 6 {
-            let (pp, pt) = searcher.move_stack[ply - 3];
-            &searcher.cont3_hist[pp][pt]
-        } else {
-            &ZERO_CH
-        };
-        let t4 = if ply >= 4 && searcher.move_stack[ply - 4].0 < 6 {
-            let (pp, pt) = searcher.move_stack[ply - 4];
-            &searcher.cont4_hist[pp][pt]
-        } else {
-            &ZERO_CH
-        };
-        let t6 = if ply >= 6 && searcher.move_stack[ply - 6].0 < 6 {
-            let (pp, pt) = searcher.move_stack[ply - 6];
-            &searcher.cont6_hist[pp][pt]
-        } else {
-            &ZERO_CH
-        };
-        // Prefetch cold 768-byte history slices BEFORE computing opponent_threats()
-        // so L2/SLC misses overlap with threat bitboard generation!
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            for p in [
-                pawn_slice.as_ptr() as *const u8,
-                t1.as_ptr() as *const u8,
-                t2.as_ptr() as *const u8,
-                t3.as_ptr() as *const u8,
-                t4.as_ptr() as *const u8,
-                t6.as_ptr() as *const u8,
-            ] {
-                std::arch::asm!(
-                    "prfm pldl1keep, [{p}]",
-                    "prfm pldl1keep, [{p}, #128]",
-                    "prfm pldl1keep, [{p}, #256]",
-                    p = in(reg) p,
-                    options(nostack, readonly, preserves_flags),
-                );
-            }
-        }
+        let [pawn_ptr, t1_ptr, t2_ptr, t3_ptr, t4_ptr, t6_ptr] = slices;
         let threats = self.get_threats(pos);
-        let all_thr = threats.2;
-        let pol_ctx = if searcher.policy_active {
-            Some(crate::policy::Ctx::new(pos))
-        } else {
-            None
-        };
-        let sk0 = searcher.killers[ply][0];
-        let sk1 = searcher.killers[ply][1];
-        let skip0 = if !skip.is_empty() { skip[0] } else { Move::NULL };
-        let skip1 = if skip.len() > 1 { skip[1] } else { Move::NULL };
-        let skip2 = if skip.len() > 2 { skip[2] } else { Move::NULL };
+        let (by_pawn, by_minor, by_rook) = threats;
+        let hist_base = unsafe { searcher.history.as_ptr().add(c << 14) };
+        let board = pos.board.as_ptr();
         let tt_m = self.tt_move;
         let excl = self.excluded;
         let max_q = self.quiet_sc.len();
         let mut qn = self.quiets_n;
-        for i in 0..qml.len {
+
+        if boost_killers || pol_on || ply < 4 {
+            self.score_quiet_list_slow(
+                searcher,
+                pos,
+                ply,
+                qml,
+                checks,
+                skip0,
+                skip1,
+                boost_killers,
+                pol_on,
+                pawn_ptr,
+                t1_ptr,
+                t2_ptr,
+                t3_ptr,
+                t4_ptr,
+                t6_ptr,
+                threats,
+                hist_base,
+            );
+            return;
+        }
+
+        let sc_out = self.quiet_sc.as_mut_ptr();
+        let data_out = self.quiet_data.as_mut_ptr();
+        for i in 0..qlen {
             let m = qml.get(i);
-            if m == tt_m || m == excl || m == skip0 || m == skip1 || m == skip2 {
+            if m == tt_m || m == excl || m == skip0 || m == skip1 {
                 continue;
             }
             if qn >= max_q {
@@ -401,8 +482,114 @@ impl MovePicker {
             }
             let from = m.from() as usize;
             let to = m.to() as usize;
-            let mut qh = unsafe { *searcher.history.get_unchecked(hist_idx(c, from, to, all_thr)) } as i32;
-            let pc = pos.board[from];
+            let ft = ((by_rook >> from) & 1) as usize;
+            let tt = ((by_rook >> to) & 1) as usize;
+            let hidx = (from << 8) | (to << 2) | (ft << 1) | tt;
+            unsafe {
+                let mut qh = *hist_base.add(hidx) as i32;
+                let pc = *board.add(from);
+                let mut tb = 0i32;
+                let mut sc = 1_000_000;
+                if pc != EMPTY {
+                    let pt = piece_type(pc);
+                    let pt_to = (pt << 6) | to;
+                    // Exact bit-identical `trunc(x * K / 511)` for all `i16` values
+                    // using single 64-bit multiply: `M = (K << 32) / 511 + 1`.
+                    #[inline(always)]
+                    fn mul_div_511(x: i16, m: i64) -> i32 {
+                        let t = (x as i64) * m;
+                        ((t >> 32) + ((t as u64) >> 63) as i64) as i32
+                    }
+                    qh += (*pawn_ptr.add(pt_to) as i32) / 2;
+                    qh += *t1_ptr.add(pt_to) as i32;
+                    qh += mul_div_511(*t2_ptr.add(pt_to), 0xacd6_6b36); // 345/511
+                    qh += mul_div_511(*t3_ptr.add(pt_to), 0x4ba5_d2ea); // 151/511
+                    qh += mul_div_511(*t4_ptr.add(pt_to), 0x80c0_6031); // 257/511
+                    qh += mul_div_511(*t6_ptr.add(pt_to), 0x65b2_d96d); // 203/511
+                    let fbb = 1u64 << from;
+                    let tbb = 1u64 << to;
+                    // Branchless threat bonus (eliminates 4-way `match pt` mispredicts).
+                    let (tmask, tval) = if pt == QUEEN {
+                        (by_rook, 6000)
+                    } else if pt == ROOK {
+                        (by_minor, 4500)
+                    } else if pt == KNIGHT || pt == BISHOP {
+                        (by_pawn, 3000)
+                    } else {
+                        (0u64, 0)
+                    };
+                    let tb0 = if (fbb & tmask) != 0 { tval } else { 0 };
+                    tb = if (tbb & tmask) != 0 { -tval } else { tb0 };
+                    sc += qh + tb;
+                    if (tbb & *checks.get_unchecked(pt)) != 0 && tb >= 0 {
+                        sc += 4000;
+                    }
+                } else {
+                    sc += qh;
+                }
+                (*sc_out.add(qn)).write(sc);
+                (*data_out.add(qn)).write(QuietData {
+                    qh,
+                    tb: tb as i16,
+                    mv: m,
+                });
+            }
+            qn += 1;
+        }
+        self.quiets_n = qn;
+    }
+
+    #[inline(never)]
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn score_quiet_list_slow(
+        &mut self,
+        searcher: &Searcher,
+        pos: &Position,
+        ply: usize,
+        qml: &MoveList,
+        checks: &[Bitboard; 6],
+        skip0: Move,
+        skip1: Move,
+        boost_killers: bool,
+        pol_on: bool,
+        pawn_ptr: *const i16,
+        t1_ptr: *const i16,
+        t2_ptr: *const i16,
+        t3_ptr: *const i16,
+        t4_ptr: *const i16,
+        t6_ptr: *const i16,
+        threats: (Bitboard, Bitboard, Bitboard),
+        hist_base: *const i16,
+    ) {
+        let board = pos.board.as_ptr();
+        let by_rook = threats.2;
+        let tt_m = self.tt_move;
+        let excl = self.excluded;
+        let max_q = self.quiet_sc.len();
+        let mut qn = self.quiets_n;
+        let pol_ctx = if pol_on {
+            Some(crate::policy::Ctx::new(pos))
+        } else {
+            None
+        };
+        let sk0 = searcher.killers[ply][0];
+        let sk1 = searcher.killers[ply][1];
+        for i in 0..qml.len {
+            let m = qml.get(i);
+            if m == tt_m || m == excl || m == skip0 || m == skip1 {
+                continue;
+            }
+            if qn >= max_q {
+                break;
+            }
+            let from = m.from() as usize;
+            let to = m.to() as usize;
+            let ft = ((by_rook >> from) & 1) as usize;
+            let tt = ((by_rook >> to) & 1) as usize;
+            let hidx = (from << 8) | (to << 2) | (ft << 1) | tt;
+            let mut qh = unsafe { *hist_base.add(hidx) } as i32;
+            let pc = unsafe { *board.add(from) };
             let mut tb = 0i32;
             let mut sc = 1_000_000;
             if ply < 4 {
@@ -410,15 +597,18 @@ impl MovePicker {
             }
             if pc != EMPTY {
                 let pt = piece_type(pc);
-                qh += (pawn_slice[pt][to] as i32) / 2;
-                qh += t1[pt][to] as i32;
-                qh += (t2[pt][to] as i32) * 345 / 511;
-                qh += (t3[pt][to] as i32) * 151 / 511;
-                qh += (t4[pt][to] as i32) * 257 / 511;
-                qh += (t6[pt][to] as i32) * 203 / 511;
+                let pt_to = (pt << 6) | to;
+                unsafe {
+                    qh += (*pawn_ptr.add(pt_to) as i32) / 2;
+                    qh += *t1_ptr.add(pt_to) as i32;
+                    qh += (*t2_ptr.add(pt_to) as i32) * 345 / 511;
+                    qh += (*t3_ptr.add(pt_to) as i32) * 151 / 511;
+                    qh += (*t4_ptr.add(pt_to) as i32) * 257 / 511;
+                    qh += (*t6_ptr.add(pt_to) as i32) * 203 / 511;
+                }
                 tb = threat_bonus(pt, m.from(), m.to(), threats);
                 sc += qh + tb;
-                if (crate::bitboard::bb(m.to()) & checks[pt]) != 0 && tb >= 0 {
+                if ((1u64 << to) & checks[pt]) != 0 && tb >= 0 {
                     sc += 4000;
                 }
             } else {
@@ -434,12 +624,14 @@ impl MovePicker {
             if let Some(ref ctx) = pol_ctx {
                 sc += ctx.bonus(pos, m, searcher.params.pol_scale);
             }
-            self.quiet_sc[qn].write(sc);
-            self.quiet_data[qn].write(QuietData {
-                qh,
-                tb: tb as i16,
-                mv: m,
-            });
+            unsafe {
+                self.quiet_sc.get_unchecked_mut(qn).write(sc);
+                self.quiet_data.get_unchecked_mut(qn).write(QuietData {
+                    qh,
+                    tb: tb as i16,
+                    mv: m,
+                });
+            }
             qn += 1;
         }
         self.quiets_n = qn;
@@ -451,6 +643,7 @@ impl MovePicker {
         pos: &Position,
         ply: usize,
         checks: &[Bitboard; 6],
+        policy_on: bool,
     ) -> Option<PickedMove> {
         if self.stage == 0 {
             self.stage = 1;
@@ -479,6 +672,7 @@ impl MovePicker {
                 // of generating all ~35 pseudo-legal captures + quiets. Quiet evasions
                 // are compacted back into `ml` in-place so `MovePicker::next` needs only
                 // one `MoveList` on its stack.
+                let slices = Self::resolve_and_prefetch_quiet_slices(searcher, pos, ply);
                 pos.generate_evasions(&mut ml);
                 let mut q_len = 0usize;
                 for i in 0..ml.len {
@@ -505,7 +699,7 @@ impl MovePicker {
                 }
                 ml.len = q_len;
                 self.bad_i = self.bad_lo;
-                self.score_quiet_list(searcher, pos, ply, &ml, checks, &[], true);
+                self.score_quiet_list(searcher, pos, ply, &ml, checks, Move::NULL, Move::NULL, true, policy_on, slices);
             } else {
                 pos.generate_captures(&mut ml);
                 for i in 0..ml.len {
@@ -549,12 +743,12 @@ impl MovePicker {
                 self.stage = 6;
             } else {
                 while self.killer_idx < 2 {
-                    let km = searcher.killers[ply][self.killer_idx];
+                    let km = searcher.killers[ply][self.killer_idx as usize];
                     self.killer_idx += 1;
                     if km == Move::NULL
                         || km == self.tt_move
                         || km == self.excluded
-                        || self.yielded_killers[..self.yielded_killers_n].contains(&km)
+                        || self.yielded_killers[..self.yielded_killers_n as usize].contains(&km)
                         || km.is_ep()
                         || km.is_promo()
                         || pos.board[km.to() as usize] != EMPTY
@@ -562,7 +756,7 @@ impl MovePicker {
                         continue;
                     }
                     if pos.is_pseudo_legal(km) {
-                        self.yielded_killers[self.yielded_killers_n] = km;
+                        self.yielded_killers[self.yielded_killers_n as usize] = km;
                         self.yielded_killers_n += 1;
                         return Some(PickedMove {
                             mv: km,
@@ -583,11 +777,12 @@ impl MovePicker {
                 self.stage = 6;
             } else {
                 self.stage = 5;
+                let slices = Self::resolve_and_prefetch_quiet_slices(searcher, pos, ply);
                 let mut qml = MoveList::new();
                 pos.generate_quiets(&mut qml);
-                let skip = self.yielded_killers;
-                let skip_n = self.yielded_killers_n;
-                self.score_quiet_list(searcher, pos, ply, &qml, checks, &skip[..skip_n], false);
+                let skip0 = self.yielded_killers[0];
+                let skip1 = self.yielded_killers[1];
+                self.score_quiet_list(searcher, pos, ply, &qml, checks, skip0, skip1, false, policy_on, slices);
             }
         }
 
@@ -916,13 +1111,46 @@ impl SearchParams {
     }
 }
 
+#[derive(Copy, Clone)]
+struct RawTT {
+    ptr: *const crate::tt::Bucket,
+    len: usize,
+}
+
+// SAFETY: `RawTT` always points to the backing `Vec<Bucket>` owned by
+// `Searcher.tt: Arc<TT>`, whose allocation is immutable during search and
+// whose slots are atomic (`Bucket: Sync`).
+unsafe impl Send for RawTT {}
+
+impl RawTT {
+    #[inline(always)]
+    fn from_tt(tt: &TT) -> Self {
+        let (ptr, len) = tt.raw_table();
+        RawTT { ptr, len }
+    }
+    #[inline(always)]
+    fn probe(self, key: u64) -> Option<crate::tt::Entry> {
+        unsafe { TT::probe_raw(self.ptr, self.len, key) }
+    }
+    #[inline(always)]
+    fn prefetch(self, key: u64) {
+        unsafe { TT::prefetch_raw(self.ptr, self.len, key) }
+    }
+}
+
+#[repr(C)]
 pub struct Searcher {
-    pub tt: Arc<TT>,
-    pub threads: usize,
-    pub multi_pv: usize,
-    pub move_overhead_ms: u64,
-    pub params: SearchParams,
-    killers: [[Move; 2]; MAX_PLY],
+    // --- Hot per-node cache lines (0..256B on Apple M6 128B lines) ---
+    tt_raw: RawTT,
+    pub nodes: u64,
+    pub seldepth: usize,
+    null_ply: usize,
+    min_nmp_ply: usize,
+    root_depth: usize,
+    stopped: bool,
+    is_helper: bool,
+    pondering: bool,
+    time_managed: bool,
     /// Threat-indexed butterfly history: [side][from][to][from_thr][to_thr].
     history: Box<[i16]>,
     /// Capture history: [colour][attacker piece][to][victim piece].
@@ -950,29 +1178,39 @@ pub struct Searcher {
     cont_corr: Box<[[[i16; 64]; 6]; 2]>,
     cont2_corr: Box<[[[i16; 64]; 6]; 2]>,
     cont_2d_corr: Box<[[[[i16; 64]; 6]; 64]; 6]>,
-    /// Opponent-move stack for continuation indexing: (piece, to) per ply.
-    move_stack: [(usize, usize); MAX_PLY],
-    eval_stack: [i32; MAX_PLY],
+    /// Precomputed `[depth][moves]` LMR reduction table (1024ths of a ply).
+    lmr_table: Box<[[i32; 64]; 64]>,
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
-    pv_len: [usize; MAX_PLY],
-
-    pub nodes: u64,
-    pub seldepth: usize,
+    pub params: SearchParams,
+    net: Option<eval::EvalCore>,
+    finny: crate::nnue::FinnyTable,
+    screlu_finny: crate::screlu::ScreluFinny,
+    // --- Compact per-ply stacks (1,408B total vs 4,736B previously) ---
+    killers: [[Move; 2]; MAX_PLY],
+    /// Opponent-move stack for continuation indexing: (piece, to) per ply.
+    move_stack: [(u8, u8); MAX_PLY],
+    eval_stack: [i16; MAX_PLY],
+    pv_len: [u8; MAX_PLY],
+    /// Double extensions already used on the current line, per ply.
+    ext_used: [u8; MAX_PLY],
+    /// Count of beta cutoffs seen at each ply (Stockfish `cutoffCnt`).
+    cutoff_cnt: [u8; MAX_PLY],
+    // --- Cold ownership / time-management / root-only fields ---
+    pub tt: Arc<TT>,
+    pub threads: usize,
+    pub multi_pv: usize,
+    pub move_overhead_ms: u64,
     start: Instant,
     soft: Option<Duration>,
     hard: Option<Duration>,
-    time_managed: bool,
-    pondering: bool,
     node_limit: Option<u64>,
     mate_limit: Option<u32>,
     root_searchmoves: Vec<Move>,
     root_excluded: [Move; 64],
     root_excluded_len: usize,
-    stopped: bool,
     smp_stop: Option<Arc<AtomicBool>>,
     shared_nodes: Option<Arc<AtomicU64>>,
     last_reported_nodes: u64,
-    is_helper: bool,
     /// Persistent SMP helper searchers (main thread only).  Created lazily
     /// on first multi-threaded search and reused so their histories persist
     /// across moves (decayed in `reset` like the main thread's).
@@ -989,29 +1227,17 @@ pub struct Searcher {
     best_move: Move,
     best_score: i32,
     best_pv: Vec<Move>,
-    /// Double extensions already used on the current line, per ply.
-    ext_used: [i32; MAX_PLY],
-    root_depth: usize,
-    /// Count of beta cutoffs seen at each ply (Stockfish `cutoffCnt`).
-    cutoff_cnt: [u8; MAX_PLY],
-
-    null_ply: usize,
-    min_nmp_ply: usize,
     prev_score: i32,
     finished_depth: i32,
-    net: Option<eval::EvalCore>,
-    finny: crate::nnue::FinnyTable,
-    screlu_finny: crate::screlu::ScreluFinny,
-    /// Precomputed `[depth][moves]` LMR reduction table (1024ths of a ply).
-    lmr_table: Box<[[i32; 64]; 64]>,
-    /// Consult the distilled policy prior for quiet ordering at deep nodes.
-    policy_active: bool,
 }
 
 impl Searcher {
     pub fn new(hash_mb: usize) -> Searcher {
+        let tt = Arc::new(TT::new(hash_mb));
+        let tt_raw = RawTT::from_tt(&tt);
         Searcher {
-            tt: Arc::new(TT::new(hash_mb)),
+            tt,
+            tt_raw,
             threads: 1,
             multi_pv: 1,
             move_overhead_ms: 25,
@@ -1034,7 +1260,7 @@ impl Searcher {
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
             cont_2d_corr: Box::new([[[[0; 64]; 6]; 64]; 6]),
             move_stack: [(6, 0); MAX_PLY],
-            eval_stack: [INF; MAX_PLY],
+            eval_stack: [INF as i16; MAX_PLY],
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             nodes: 0,
@@ -1073,7 +1299,6 @@ impl Searcher {
             finny: crate::nnue::FinnyTable::new(),
             screlu_finny: crate::screlu::ScreluFinny::new(),
             lmr_table: Box::new([[0; 64]; 64]),
-            policy_active: false,
         }
     }
 
@@ -1083,8 +1308,10 @@ impl Searcher {
         shared_nodes: Arc<AtomicU64>,
         net: Option<eval::EvalCore>,
     ) -> Searcher {
+        let tt_raw = RawTT::from_tt(&tt);
         Searcher {
             tt,
+            tt_raw,
             threads: 1,
             multi_pv: 1,
             move_overhead_ms: 25,
@@ -1107,7 +1334,7 @@ impl Searcher {
             cont2_corr: Box::new([[[0; 64]; 6]; 2]),
             cont_2d_corr: Box::new([[[[0; 64]; 6]; 64]; 6]),
             move_stack: [(6, 0); MAX_PLY],
-            eval_stack: [INF; MAX_PLY],
+            eval_stack: [INF as i16; MAX_PLY],
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             nodes: 0,
@@ -1146,12 +1373,12 @@ impl Searcher {
             finny: crate::nnue::FinnyTable::new(),
             screlu_finny: crate::screlu::ScreluFinny::new(),
             lmr_table: Box::new([[0; 64]; 64]),
-            policy_active: false,
         }
     }
 
     pub fn resize(&mut self, mb: usize) {
         self.tt = Arc::new(TT::new(mb));
+        self.tt_raw = RawTT::from_tt(&self.tt);
     }
 
     pub fn new_game(&mut self) {
@@ -1252,7 +1479,7 @@ impl Searcher {
         self.killers = [[Move::NULL; 2]; MAX_PLY];
         self.params.fill_lmr_table(&mut self.lmr_table);
         for i in 0..MAX_PLY {
-            self.pv_len[i] = i;
+            self.pv_len[i] = i as u8;
         }
         self.decay_histories();
         self.move_stack = [(6, 0); MAX_PLY];
@@ -1358,7 +1585,8 @@ impl Searcher {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn check_limits(&mut self) {
         if self.stopped {
             return;
@@ -1409,22 +1637,36 @@ impl Searcher {
 
     #[inline]
     fn score_capture(&self, pos: &Position, m: Move) -> (i32, bool) {
-        let from = m.from();
-        let to = m.to();
+        let from = m.from() as usize;
+        let to = m.to() as usize;
         if m.is_promo() {
             let see_ok = pos.see_ge(m, 0);
             let base = if see_ok { 8_000_000 } else { 1_000_000 };
             return (base + eval::MG_VALUE[m.promo_pt()], see_ok);
         }
-        let ch_raw = self.capture_history(pos, m);
-        let see_ok = pos.see_ge(m, 0);
-        let victim = if m.is_ep() {
-            PAWN
+        let attacker_pc = unsafe { *pos.board.get_unchecked(from) };
+        let is_ep = m.is_ep();
+        let victim_pc = if is_ep {
+            piece_index(pos.stm.flip(), PAWN)
         } else {
-            piece_type(pos.board[to as usize])
+            unsafe { *pos.board.get_unchecked(to) }
         };
-        let attacker = piece_type(pos.board[from as usize]);
-        let mvv_lva = 100 * eval::MG_VALUE[victim] - eval::MG_VALUE[attacker];
+        let att = piece_type(attacker_pc);
+        let vic = if is_ep { PAWN } else { piece_type(victim_pc) };
+        let ch_raw = if attacker_pc == EMPTY || victim_pc == EMPTY {
+            0
+        } else {
+            unsafe {
+                *self
+                    .cap_hist
+                    .get_unchecked(pos.stm.idx())
+                    .get_unchecked(att)
+                    .get_unchecked(to)
+                    .get_unchecked(vic) as i32
+            }
+        };
+        let see_ok = pos.see_ge(m, 0);
+        let mvv_lva = 100 * eval::MG_VALUE[vic] - eval::MG_VALUE[att];
         let ch = ch_raw / 16;
         let sc = if see_ok {
             7_000_000 + mvv_lva + ch
@@ -1467,31 +1709,31 @@ impl Searcher {
             if ply >= 1 {
                 let (pp, pt) = self.move_stack[ply - 1];
                 if pp < 6 {
-                    h += self.cont_hist[pp][pt][pt_piece][to] as i32;
+                    h += self.cont_hist[pp as usize][pt as usize][pt_piece][to] as i32;
                 }
             }
             if ply >= 2 {
                 let (pp, pt) = self.move_stack[ply - 2];
                 if pp < 6 {
-                    h += (self.cont2_hist[pp][pt][pt_piece][to] as i32) * 345 / 511;
+                    h += (self.cont2_hist[pp as usize][pt as usize][pt_piece][to] as i32) * 345 / 511;
                 }
             }
             if ply >= 3 {
                 let (pp, pt) = self.move_stack[ply - 3];
                 if pp < 6 {
-                    h += (self.cont3_hist[pp][pt][pt_piece][to] as i32) * 151 / 511;
+                    h += (self.cont3_hist[pp as usize][pt as usize][pt_piece][to] as i32) * 151 / 511;
                 }
             }
             if ply >= 4 {
                 let (pp, pt) = self.move_stack[ply - 4];
                 if pp < 6 {
-                    h += (self.cont4_hist[pp][pt][pt_piece][to] as i32) * 257 / 511;
+                    h += (self.cont4_hist[pp as usize][pt as usize][pt_piece][to] as i32) * 257 / 511;
                 }
             }
             if ply >= 6 {
                 let (pp, pt) = self.move_stack[ply - 6];
                 if pp < 6 {
-                    h += (self.cont6_hist[pp][pt][pt_piece][to] as i32) * 203 / 511;
+                    h += (self.cont6_hist[pp as usize][pt as usize][pt_piece][to] as i32) * 203 / 511;
                 }
             }
         }
@@ -1556,31 +1798,31 @@ impl Searcher {
             if ply >= 1 {
                 let (pp, pt) = self.move_stack[ply - 1];
                 if pp < 6 {
-                    update_history_entry(&mut self.cont_hist[pp][pt][bpt][bto], bonus);
+                    update_history_entry(&mut self.cont_hist[pp as usize][pt as usize][bpt][bto], bonus);
                 }
             }
             if ply >= 2 {
                 let (pp, pt) = self.move_stack[ply - 2];
                 if pp < 6 {
-                    update_history_entry(&mut self.cont2_hist[pp][pt][bpt][bto], bonus * 345 / 511);
+                    update_history_entry(&mut self.cont2_hist[pp as usize][pt as usize][bpt][bto], bonus * 345 / 511);
                 }
             }
             if ply >= 3 {
                 let (pp, pt) = self.move_stack[ply - 3];
                 if pp < 6 {
-                    update_history_entry(&mut self.cont3_hist[pp][pt][bpt][bto], bonus * 151 / 511);
+                    update_history_entry(&mut self.cont3_hist[pp as usize][pt as usize][bpt][bto], bonus * 151 / 511);
                 }
             }
             if ply >= 4 {
                 let (pp, pt) = self.move_stack[ply - 4];
                 if pp < 6 {
-                    update_history_entry(&mut self.cont4_hist[pp][pt][bpt][bto], bonus * 257 / 511);
+                    update_history_entry(&mut self.cont4_hist[pp as usize][pt as usize][bpt][bto], bonus * 257 / 511);
                 }
             }
             if ply >= 6 {
                 let (pp, pt) = self.move_stack[ply - 6];
                 if pp < 6 {
-                    update_history_entry(&mut self.cont6_hist[pp][pt][bpt][bto], bonus * 203 / 511);
+                    update_history_entry(&mut self.cont6_hist[pp as usize][pt as usize][bpt][bto], bonus * 203 / 511);
                 }
             }
             let pi = (pos.pawn_key as usize) & 511;
@@ -1601,30 +1843,30 @@ impl Searcher {
                     if ply > 0 {
                         let (pp, pt) = self.move_stack[ply - 1];
                         if pp < 6 {
-                            update_history_entry(&mut self.cont_hist[pp][pt][qpt][qto], -malus);
+                            update_history_entry(&mut self.cont_hist[pp as usize][pt as usize][qpt][qto], -malus);
                         }
                         if ply >= 2 {
                             let (pp, pt) = self.move_stack[ply - 2];
                             if pp < 6 {
-                                update_history_entry(&mut self.cont2_hist[pp][pt][qpt][qto], -malus * 345 / 511);
+                                update_history_entry(&mut self.cont2_hist[pp as usize][pt as usize][qpt][qto], -malus * 345 / 511);
                             }
                         }
                         if ply >= 3 {
                             let (pp, pt) = self.move_stack[ply - 3];
                             if pp < 6 {
-                                update_history_entry(&mut self.cont3_hist[pp][pt][qpt][qto], -malus * 151 / 511);
+                                update_history_entry(&mut self.cont3_hist[pp as usize][pt as usize][qpt][qto], -malus * 151 / 511);
                             }
                         }
                         if ply >= 4 {
                             let (pp, pt) = self.move_stack[ply - 4];
                             if pp < 6 {
-                                update_history_entry(&mut self.cont4_hist[pp][pt][qpt][qto], -malus * 257 / 511);
+                                update_history_entry(&mut self.cont4_hist[pp as usize][pt as usize][qpt][qto], -malus * 257 / 511);
                             }
                         }
                         if ply >= 6 {
                             let (pp, pt) = self.move_stack[ply - 6];
                             if pp < 6 {
-                                update_history_entry(&mut self.cont6_hist[pp][pt][qpt][qto], -malus * 203 / 511);
+                                update_history_entry(&mut self.cont6_hist[pp as usize][pt as usize][qpt][qto], -malus * 203 / 511);
                             }
                         }
                     }
@@ -1682,6 +1924,51 @@ impl Searcher {
         update_history_entry(&mut self.cap_hist[c][att][to][vic], delta);
     }
 
+    #[inline(always)]
+    fn prefetch_corr(&self, pos: &Position, ply: usize, with_cont: bool) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let c = pos.stm.idx();
+            let p0 = self.pawn_corr.get_unchecked(c).get_unchecked((pos.pawn_key as usize) & CORR_MASK) as *const i16;
+            let p1 = self.nonpawn_corr.get_unchecked(c).get_unchecked(0).get_unchecked((pos.nonpawn_key[0] as usize) & CORR_MASK) as *const i16;
+            let p2 = self.nonpawn_corr.get_unchecked(c).get_unchecked(1).get_unchecked((pos.nonpawn_key[1] as usize) & CORR_MASK) as *const i16;
+            let p3 = self.minor_corr.get_unchecked(c).get_unchecked((pos.minor_key as usize) & CORR_MASK) as *const i16;
+            let p4 = self.major_corr.get_unchecked(c).get_unchecked((pos.major_key as usize) & CORR_MASK) as *const i16;
+            std::arch::asm!(
+                "prfm pldl1keep, [{p0}]",
+                "prfm pldl1keep, [{p1}]",
+                "prfm pldl1keep, [{p2}]",
+                "prfm pldl1keep, [{p3}]",
+                "prfm pldl1keep, [{p4}]",
+                p0 = in(reg) p0,
+                p1 = in(reg) p1,
+                p2 = in(reg) p2,
+                p3 = in(reg) p3,
+                p4 = in(reg) p4,
+                options(nostack, readonly, preserves_flags),
+            );
+            if with_cont && ply >= 2 {
+                let (m1, t1) = *self.move_stack.get_unchecked(ply - 1);
+                let (m2, t2) = *self.move_stack.get_unchecked(ply - 2);
+                if m1 < 6 && m2 < 6 {
+                    let p5 = self
+                        .cont_2d_corr
+                        .get_unchecked(m2 as usize)
+                        .get_unchecked(t2 as usize)
+                        .get_unchecked(m1 as usize)
+                        .get_unchecked(t1 as usize) as *const i16;
+                    std::arch::asm!(
+                        "prfm pldl1keep, [{p5}]",
+                        p5 = in(reg) p5,
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (pos, ply, with_cont);
+    }
+
     #[inline]
     fn adjust_eval_qsearch(&self, pos: &Position, raw: i32) -> i32 {
         let c = pos.stm.idx();
@@ -1708,12 +1995,12 @@ impl Searcher {
         if ply >= 1 {
             let (p1, t1) = self.move_stack[ply - 1];
             if p1 < 6 {
-                cc1 = self.cont_corr[c][p1][t1] as i32;
+                cc1 = self.cont_corr[c][p1 as usize][t1 as usize] as i32;
                 if ply >= 2 {
                     let (p2, t2) = self.move_stack[ply - 2];
                     if p2 < 6 {
-                        cc2 = self.cont2_corr[c][p2][t2] as i32;
-                        cc2d = self.cont_2d_corr[p2][t2][p1][t1] as i32;
+                        cc2 = self.cont2_corr[c][p2 as usize][t2 as usize] as i32;
+                        cc2d = self.cont_2d_corr[p2 as usize][t2 as usize][p1 as usize][t1 as usize] as i32;
                     }
                 }
             }
@@ -1748,7 +2035,7 @@ impl Searcher {
 
         // TT probe & cutoff check FIRST so qsearch TT hits skip NNUE completely.
         let key = pos.zobrist;
-        let tt_entry = self.tt.probe(key);
+        let tt_entry = self.tt_raw.probe(key);
         let tt_move = tt_entry.as_ref().map_or(Move::NULL, |e| e.get_move());
         if !in_check {
             if let Some(e) = tt_entry {
@@ -1773,6 +2060,7 @@ impl Searcher {
         let (raw_eval, mut stand_pat) = if in_check {
             (EVAL_NONE as i32, -INF)
         } else {
+            self.prefetch_corr(pos, ply, false);
             let pure_raw = if let Some(e) = tt_entry {
                 if e.eval != EVAL_NONE {
                     e.eval as i32
@@ -1864,7 +2152,7 @@ impl Searcher {
                         )
                     });
                     if pos.is_legal_fast(tt_move, pinned, in_check) {
-                        self.tt.prefetch(pos.key_after(tt_move));
+                        self.tt_raw.prefetch(pos.key_after(tt_move));
                         let child_ic = pos.gives_check_fast(tt_move, &csq, dc_cands);
                         pos.make_move(tt_move);
                         legal += 1;
@@ -2011,7 +2299,7 @@ impl Searcher {
                         pos.check_squares(),
                     )
                 });
-                self.tt.prefetch(pos.key_after(m));
+                self.tt_raw.prefetch(pos.key_after(m));
                 if !pos.is_legal_fast(m, pinned, in_check) {
                     continue;
                 }
@@ -2075,7 +2363,7 @@ impl Searcher {
         in_check: bool,
     ) -> i32 {
         if depth <= 0 {
-            self.pv_len[ply] = ply;
+            self.pv_len[ply] = ply as u8;
             self.qsearch(pos, alpha, beta, ply, in_check)
         } else {
             self.negamax(pos, alpha, beta, depth, ply, Move::NULL, cut_node, in_check)
@@ -2131,10 +2419,10 @@ impl Searcher {
                 caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
                 for k in 0..caps_n {
                     let cm = caps[k].1;
-                    self.tt.prefetch(pos.key_after(cm));
+                    self.tt_raw.prefetch(pos.key_after(cm));
                     let piece_before = piece_type(pos.board[cm.from() as usize]);
                     pos.make_move(cm);
-                    self.move_stack[ply] = (piece_before, cm.to() as usize);
+                    self.move_stack[ply] = (piece_before as u8, cm.to());
                     let saved_ext_pc = self.ext_used[ply + 1];
                     self.ext_used[ply + 1] = self.ext_used[ply];
                     let legal_pc = !pos.in_check(pos.stm.flip());
@@ -2202,10 +2490,10 @@ impl Searcher {
                 caps[..caps_n].sort_by(|a, b| b.0.cmp(&a.0));
                 for k in 0..caps_n {
                     let cm = caps[k].1;
-                    self.tt.prefetch(pos.key_after(cm));
+                    self.tt_raw.prefetch(pos.key_after(cm));
                     let piece_before = piece_type(pos.board[cm.from() as usize]);
                     pos.make_move(cm);
-                    self.move_stack[ply] = (piece_before, cm.to() as usize);
+                    self.move_stack[ply] = (piece_before as u8, cm.to());
                     let legal_pc = !pos.in_check(pos.stm.flip());
                     let v = if legal_pc {
                         let child_ic = pos.in_check(pos.stm);
@@ -2248,10 +2536,10 @@ impl Searcher {
                 }
             }
             if best_cap != Move::NULL {
-                self.tt.prefetch(pos.key_after(best_cap));
+                self.tt_raw.prefetch(pos.key_after(best_cap));
                 let piece_before = piece_type(pos.board[best_cap.from() as usize]);
                 pos.make_move(best_cap);
-                self.move_stack[ply] = (piece_before, best_cap.to() as usize);
+                self.move_stack[ply] = (piece_before as u8, best_cap.to());
                 let legal_pc = !pos.in_check(pos.stm.flip());
                 let v = if legal_pc {
                     let child_ic = pos.in_check(pos.stm);
@@ -2292,7 +2580,7 @@ impl Searcher {
         cut_node: bool,
         in_check: bool,
     ) -> i32 {
-        self.pv_len[ply] = ply;
+        self.pv_len[ply] = ply as u8;
 
         if depth <= 0 {
             return self.qsearch(pos, alpha, beta, ply, in_check);
@@ -2352,7 +2640,7 @@ impl Searcher {
         self.seldepth = self.seldepth.max(ply);
 
         let key = pos.zobrist;
-        let tt_entry = self.tt.probe(key);
+        let tt_entry = self.tt_raw.probe(key);
         let tt_move = tt_entry.as_ref().map_or(Move::NULL, |e| e.get_move());
         let tt_pv = pv_node || tt_entry.as_ref().map_or(false, |e| e.tt_pv);
 
@@ -2447,6 +2735,7 @@ impl Searcher {
         let (tt_store_eval, raw_damped, corrected_eval) = if in_check {
             (EVAL_NONE as i32, EVAL_NONE as i32, INF)
         } else {
+            self.prefetch_corr(pos, ply, true);
             let pure_raw = eval::evaluate_with_finny(
                 pos,
                 self.net.as_ref(),
@@ -2464,13 +2753,13 @@ impl Searcher {
         } else {
             (corrected_eval - raw_damped).abs()
         };
-        self.eval_stack[ply] = corrected_eval;
+        self.eval_stack[ply] = corrected_eval as i16;
         let improving = if in_check {
             false
-        } else if ply >= 2 && self.eval_stack[ply - 2] != INF {
-            corrected_eval > self.eval_stack[ply - 2]
-        } else if ply >= 4 && self.eval_stack[ply - 4] != INF {
-            corrected_eval > self.eval_stack[ply - 4]
+        } else if ply >= 2 && self.eval_stack[ply - 2] != INF as i16 {
+            corrected_eval > self.eval_stack[ply - 2] as i32
+        } else if ply >= 4 && self.eval_stack[ply - 4] != INF as i16 {
+            corrected_eval > self.eval_stack[ply - 4] as i32
         } else {
             true
         };
@@ -2567,7 +2856,7 @@ impl Searcher {
             let saved_null = self.null_ply;
             let saved_ctx = self.move_stack[ply];
             let saved_ext_nmp = self.ext_used[ply + 1];
-            self.tt.prefetch(pos.key_after_null());
+            self.tt_raw.prefetch(pos.key_after_null());
             self.move_stack[ply] = (6, 0);
             self.ext_used[ply + 1] = self.ext_used[ply];
             pos.make_null_move();
@@ -2612,19 +2901,17 @@ impl Searcher {
         let mut best_move = Move::NULL;
         let mut legal = 0;
         let orig_alpha = alpha;
-        let mut quiets_tried = [Move::NULL; 64];
+        let mut quiets_tried: [std::mem::MaybeUninit<Move>; 64] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
         let mut quiets_len = 0usize;
         let mut move_count = 0usize;
-        let mut caps_tried = [Move::NULL; 64];
+        let mut caps_tried: [std::mem::MaybeUninit<Move>; 64] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
         let mut caps_len = 0usize;
         let p = self.params;
 
         loop {
-            // Re-arm the flag on every pick: a child search (especially one
-            // entering qsearch) can change `policy_active`, and that must not
-            // leak into the parent's remaining quiet ordering.
-            self.policy_active = policy_on;
-            let Some(picked) = picker.next(self, pos, ply, &check_sq) else {
+            let Some(picked) = picker.next(self, pos, ply, &check_sq, policy_on) else {
                 break;
             };
             let m = picked.mv;
@@ -2804,13 +3091,13 @@ impl Searcher {
             {
                 move_ext = 1;
             }
-            self.tt.prefetch(pos.key_after(m));
+            self.tt_raw.prefetch(pos.key_after(m));
             let new_depth = depth - 1 + move_ext;
             pos.make_move(m);
-            self.move_stack[ply] = (piece_before, m.to() as usize);
+            self.move_stack[ply] = (piece_before as u8, m.to());
             move_count += 1;
             let saved_ext = self.ext_used[ply + 1];
-            self.ext_used[ply + 1] = self.ext_used[ply] + (move_ext == 2) as i32;
+            self.ext_used[ply + 1] = self.ext_used[ply] + (move_ext == 2) as u8;
             legal += 1;
             let root_nodes_before = if root { self.nodes } else { 0 };
 
@@ -2900,7 +3187,7 @@ impl Searcher {
                         let (pp, pt) = self.move_stack[ply - 1];
                         if pp < 6 {
                             let mal = (140 * re_depth - 70).clamp(32, 1600) / 2;
-                            update_history_entry(&mut self.cont_hist[pp][pt][piece_before][m.to() as usize], -mal);
+                            update_history_entry(&mut self.cont_hist[pp as usize][pt as usize][piece_before][m.to() as usize], -mal);
                         }
                     }
                 }
@@ -2929,30 +3216,39 @@ impl Searcher {
                     alpha = score;
                     if pv_node {
                         self.pv[ply][ply] = m;
-                        let end = self.pv_len[ply + 1].max(ply + 1);
+                        let end = (self.pv_len[ply + 1] as usize).max(ply + 1);
                         for i in ply + 1..end {
                             self.pv[ply][i] = self.pv[ply + 1][i];
                         }
-                        self.pv_len[ply] = end;
+                        self.pv_len[ply] = end as u8;
                     }
                     if score >= beta {
                         self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
                         let hist_depth = depth + (score > beta + 80) as i32;
                         if is_quiet {
                             let all_threats = picker.get_threats(pos).2;
+                            let qt = unsafe {
+                                std::slice::from_raw_parts(quiets_tried.as_ptr() as *const Move, quiets_len)
+                            };
                             self.update_quiet_stats(
                                 pos,
                                 m,
-                                &quiets_tried[..quiets_len],
+                                qt,
                                 ply,
                                 hist_depth,
                                 all_threats,
                             );
                             if self.params.cap_malus != 0 {
-                                self.penalize_captures(pos, &caps_tried[..caps_len], hist_depth);
+                                let ct = unsafe {
+                                    std::slice::from_raw_parts(caps_tried.as_ptr() as *const Move, caps_len)
+                                };
+                                self.penalize_captures(pos, ct, hist_depth);
                             }
                         } else {
-                            self.update_capture_stats(pos, m, hist_depth, &caps_tried[..caps_len]);
+                            let ct = unsafe {
+                                std::slice::from_raw_parts(caps_tried.as_ptr() as *const Move, caps_len)
+                            };
+                            self.update_capture_stats(pos, m, hist_depth, ct);
                         }
                         break;
                     }
@@ -2960,11 +3256,15 @@ impl Searcher {
             }
 
             if is_quiet && quiets_len < quiets_tried.len() {
-                quiets_tried[quiets_len] = m;
+                unsafe {
+                    quiets_tried.get_unchecked_mut(quiets_len).write(m);
+                }
                 quiets_len += 1;
             }
             if !is_quiet && self.params.cap_malus != 0 && caps_len < caps_tried.len() {
-                caps_tried[caps_len] = m;
+                unsafe {
+                    caps_tried.get_unchecked_mut(caps_len).write(m);
+                }
                 caps_len += 1;
             }
         }
@@ -3047,12 +3347,12 @@ impl Searcher {
             if ply >= 1 {
                 let (p1, t1) = self.move_stack[ply - 1];
                 if p1 < 6 {
-                    update_corr_entry(&mut self.cont_corr[c][p1][t1], bonus);
+                    update_corr_entry(&mut self.cont_corr[c][p1 as usize][t1 as usize], bonus);
                     if ply >= 2 {
                         let (p2, t2) = self.move_stack[ply - 2];
                         if p2 < 6 {
-                            update_corr_entry(&mut self.cont2_corr[c][p2][t2], bonus);
-                            update_corr_entry(&mut self.cont_2d_corr[p2][t2][p1][t1], bonus);
+                            update_corr_entry(&mut self.cont2_corr[c][p2 as usize][t2 as usize], bonus);
+                            update_corr_entry(&mut self.cont_2d_corr[p2 as usize][t2 as usize][p1 as usize][t1 as usize], bonus);
                         }
                     }
                 }
@@ -3101,7 +3401,7 @@ impl Searcher {
     }
 
     pub fn pv_line(&self) -> Vec<Move> {
-        let end = self.pv_len[0];
+        let end = self.pv_len[0] as usize;
         let mut v = Vec::new();
         for i in 0..end {
             let m = self.pv[0][i];
@@ -3217,7 +3517,7 @@ impl Searcher {
     fn search_helper(&mut self, pos: &mut Position, max_depth: u32, tid: usize) {
         set_high_qos();
         for i in 0..MAX_PLY {
-            self.pv_len[i] = i;
+            self.pv_len[i] = i as u8;
         }
         let skip_mod = (tid as u32 % 3) + 2;
         for depth in 1..=max_depth {
@@ -3324,6 +3624,7 @@ impl Searcher {
         for (i, h) in helpers.iter_mut().enumerate() {
             let tid = i + 1;
             h.tt = Arc::clone(&self.tt);
+            h.tt_raw = self.tt_raw;
             h.params = self.params;
             if tid % 2 == 1 {
                 h.params.lmr_base = (self.params.lmr_base - 8).max(50);
@@ -3356,7 +3657,7 @@ impl Searcher {
             h.move_stack = [(6, 0); MAX_PLY];
             h.root_searchmoves = self.root_searchmoves.clone();
             for i in 0..MAX_PLY {
-                h.pv_len[i] = i;
+                h.pv_len[i] = i as u8;
             }
         }
 
