@@ -8,7 +8,7 @@
 
 - **Authors:** lusolitaire-dot & Antigravity
 - **License:** GPL-3.0-only
-- **Latest Release:** **Vesper 1.3.0** — self-contained builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (x86-64 AVX-512/AVX2 + ARM64)**, **Android ARM64 (NEON + dotprod)**, and **macOS Apple Silicon (PGO)** with embedded **`vesper-v6-1024-deep-psqt.bin`** (`1024 → 16 → 32 → 1` Deep-Head + PSQT, 16.5 MB — 30% smaller, **+13.0 Elo** over `v1.2.1` in `2.0+0.02` blitz), full Stockfish-style ProbCut (`-12.2%` bench nodes), 128-byte cache-line-tiled NEON SDOT inference (`+24.6%` faster on `v6-1024`, `+7.1%` faster on `v3-1536`), zero-branch parallel `TT::probe` with early `key_after` prefetch, and pure-Rust **Syzygy Endgame Tablebases** (`WDL` + `DTZ`)!
+- **Latest Release:** **Vesper 1.3.1** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (x86-64 AVX-512/AVX2 + ARM64)**, **Android ARM64 (NEON + dotprod)**, and **macOS Apple Silicon** with embedded **`vesper-v6-1024-deep-psqt.bin`**. Closes **+56.6 Elo** on Official Stockfish 15 over `v1.3.0` (`-147.2` → **`-90.6 ± 26.1 Elo`** at `2.0+0.02`) via critical search/TT/qsearch soundness fixes, smooth 50-move damping + improved time management (`+8.7 Elo`), Low-Ply History + sharp-position expansion, and a 3-part bit-identical speed pack (**`2.51M NPS`** PGO on Apple M6, `+8.8%` over baseline), plus forward-compatible `VESPER7` (`16hm`, `HL<=2048`) NNUE loader support.
 
 ---
 
@@ -47,6 +47,7 @@ All measurements on Apple M1 (4P+4E cores, 8 GB RAM, AC power, Hash 64 MB).
 ### Strength
 | Matchup | Format | Result | Elo |
 |---|---|---|---:|
+| **Vesper 1.3.1 (`v6-1024`, PGO)** vs **Official Stockfish 15** | `1T 2.0+0.02` (200g, M6) | `74.5/200` (`37.2%`, `65%` draws) | **`−90.6 ± 26.1`** *(+56.6 vs `v1.3.0`)* |
 | **Vesper 1.3.0 (`v6-1024 Deep+PSQT`)** vs Vesper 1.2.1 (`v3-1536`) | `1T 2.0+0.02` (400g, M6) | `207.5/400` (`51.9%`, `LLR=+1.62`) | **`+13.0`** |
 | **Vesper 1.2 (`v3-1536`)** vs Vesper 1.1 (`v3-1536` baseline) | `1T 25ms/move` (600g SPRT) | `329.5/600` (`54.9%`, `LLR=+5.07`) | **`+34.3`** |
 | **Vesper 1.2 (`v3-1536`)** vs **Official Stockfish 15** | `1T 50ms/move` (300g, M6) | `120.5/300` (`40.2%`, `28%` draws) | **`−69.2`** *(~3480–3500)* |

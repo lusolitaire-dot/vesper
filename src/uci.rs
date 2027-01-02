@@ -498,7 +498,7 @@ pub fn run() {
                     not(feature = "embed-patricia"),
                     not(feature = "eval-sf18")
                 ))]
-                println!("id name Vesper 1.3.0");
+                println!("id name Vesper 1.3.1");
                 println!("id author lusolitaire-dot & Antigravity");
                 println!("option name Hash type spin default 16 min 1 max 16384");
                 println!("option name Clear Hash type button");
