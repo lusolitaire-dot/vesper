@@ -111,45 +111,41 @@ const fn make_nnz_table() -> [[u16; 8]; 256] {
 #[allow(dead_code)]
 static NNZ_TABLE: [[u16; 8]; 256] = make_nnz_table();
 
+#[allow(dead_code)]
+const fn make_popcnt8() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        table[mask] = mask.count_ones() as u8;
+        mask += 1;
+    }
+    table
+}
+
+#[allow(dead_code)]
+static POPCNT8: [u8; 256] = make_popcnt8();
+
 const PSQT_Q: f32 = 65536.0;
 const INV_PSQT_Q: f32 = 1.0 / PSQT_Q;
 
 #[repr(C, align(128))]
-#[derive(Clone)]
-struct V5FinnyEntry {
-    acc: [i16; MAX_V5_HL],
+#[derive(Clone, Copy)]
+struct Tile128([i16; 64]);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V5FinnyMeta {
     psqt: [i32; OUTPUT_BUCKETS],
     bb: [Bitboard; 12],
     generation: u64,
 }
 
-impl V5FinnyEntry {
-    fn empty() -> Self {
+impl V5FinnyMeta {
+    const fn empty() -> Self {
         Self {
-            acc: [0; MAX_V5_HL],
             psqt: [0; OUTPUT_BUCKETS],
             bb: [0; 12],
             generation: u64::MAX,
-        }
-    }
-}
-
-/// Compact 4 KB/ply V5/V6 accumulator entry (half the stride of `nnue::Accumulator`,
-/// zero dead gap between perspectives so active search plies stay inside Apple M6 L1D).
-#[repr(C, align(128))]
-#[derive(Clone, Copy)]
-struct V5Acc {
-    acc: [[i16; MAX_V5_HL]; 2],
-    psqt: [[i32; OUTPUT_BUCKETS]; 2],
-    king_sq: [u8; 2],
-}
-
-impl V5Acc {
-    const fn empty() -> Self {
-        Self {
-            acc: [[0; MAX_V5_HL]; 2],
-            psqt: [[0; OUTPUT_BUCKETS]; 2],
-            king_sq: [0; 2],
         }
     }
 }
@@ -169,38 +165,76 @@ fn next_finny_token() -> u64 {
 #[repr(C, align(64))]
 struct V5Scratch {
     x_u32: [u32; MAX_V5_HL / 4],
+    masks: [u64; MAX_V5_HL / 256],
     nnz: [u16; MAX_V5_HL / 4 + 8],
 }
 
+/// Compact contiguous `V5Finny`:
+/// - `stack_acc`: single 128B-aligned allocation with odd-skew stride `2*hl + 128B` per ply
+///   (`4224B = 33*128B` for v6-1024 vs 8320B; `6272B = 49*128B` for v7-1536 vs 8320B).
+///   Each ply packs `[acc[0] (hl*i16), acc[1] (hl*i16), psqt (64B), king_sq (2B)]` so one
+///   pointer reaches everything and avoids power-of-2 L1D set aliasing.
+/// - `finny_acc` + `finny_meta`: sized to `4 * input_buckets` and `hl` (`85 KB` for v6-1024,
+///   `201 KB` for v7-1536, vs `270 KB`).
 pub struct V5Finny {
-    entries: Box<[V5FinnyEntry]>, // 2 * 2 * MAX_INPUT_BUCKETS = 64
-    stack: Vec<V5Acc>,            // compact accumulator stack
+    finny_acc: Vec<Tile128>,
+    finny_meta: Vec<V5FinnyMeta>,
+    stack_acc: Vec<Tile128>,
+    stack_cap: usize,
+    stride: usize,        // exact multiple of 64 (== hl for all v5/v6/v7 deep+psqt)
+    ply_i16_stride: usize,// 2 * stride + 64 (odd number of 128B tiles)
     #[allow(dead_code)]
-    scratch: Box<V5Scratch>,      // 64B-aligned L1H scratch (avoids stack frame & stack-probe loop)
-    token: u64,                   // non-zero validity token stored in `pos.nnue_dirty[ply].v5_valid`
-    gen: u64,                     // last seen network GENERATION
+    scratch: Box<V5Scratch>,
+    token: u64,
+    cfg_key: u64,
 }
 
 impl V5Finny {
     pub fn new() -> Self {
         Self {
-            entries: vec![V5FinnyEntry::empty(); 2 * 2 * MAX_INPUT_BUCKETS].into_boxed_slice(),
-            stack: vec![V5Acc::empty(); 136],
+            finny_acc: Vec::new(),
+            finny_meta: Vec::new(),
+            stack_acc: Vec::new(),
+            stack_cap: 0,
+            stride: 0,
+            ply_i16_stride: 0,
             scratch: Box::new(V5Scratch {
                 x_u32: [0; MAX_V5_HL / 4],
+                masks: [0; MAX_V5_HL / 256],
                 nnz: [0; MAX_V5_HL / 4 + 8],
             }),
             token: next_finny_token(),
-            gen: u64::MAX,
+            cfg_key: u64::MAX,
         }
     }
 
     pub fn clear(&mut self) {
-        for e in self.entries.iter_mut() {
-            e.generation = u64::MAX;
+        for m in self.finny_meta.iter_mut() {
+            m.generation = u64::MAX;
         }
         self.token = next_finny_token();
-        self.gen = u64::MAX;
+        self.cfg_key = u64::MAX;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn configure(&mut self, input_buckets: usize, hl: usize, cfg_key: u64) {
+        let stride = (hl + 63) & !63;
+        let tiles_per_persp = stride / 64;
+        let tiles_per_ply = tiles_per_persp * 2 + 1;
+        let n_entries = 4 * input_buckets;
+        let need_finny_acc = n_entries * tiles_per_persp;
+        if self.stride != stride || self.finny_meta.len() != n_entries || self.finny_acc.len() != need_finny_acc {
+            self.stride = stride;
+            self.ply_i16_stride = tiles_per_ply * 64;
+            self.finny_meta = vec![V5FinnyMeta::empty(); n_entries];
+            self.finny_acc = vec![Tile128([0; 64]); need_finny_acc];
+            let target_cap = self.stack_cap.max(136);
+            self.stack_cap = target_cap;
+            self.stack_acc = vec![Tile128([0; 64]); target_cap * tiles_per_ply];
+        }
+        self.token = next_finny_token();
+        self.cfg_key = cfg_key;
     }
 }
 
@@ -211,9 +245,21 @@ fn grow_v5_stacks(pos: &mut Position, finny: &mut V5Finny, ply: usize) {
     if pos.nnue_dirty.len() <= ply {
         pos.nnue_dirty.resize(target, crate::nnue::Dirty::empty());
     }
-    if finny.stack.len() <= ply {
-        finny.stack.resize_with(target, V5Acc::empty);
+    if finny.stack_cap <= ply {
+        let tiles_per_ply = finny.ply_i16_stride / 64;
+        finny.stack_acc.resize(target * tiles_per_ply, Tile128([0; 64]));
+        finny.stack_cap = target;
     }
+}
+
+#[inline(always)]
+unsafe fn ply_psqt_ptr(ply_base: *mut i16, stride: usize) -> *mut [i32; OUTPUT_BUCKETS] {
+    ply_base.add(stride * 2) as *mut [i32; OUTPUT_BUCKETS]
+}
+
+#[inline(always)]
+unsafe fn ply_king_ptr(ply_base: *mut i16, stride: usize) -> *mut [u8; 2] {
+    (ply_base.add(stride * 2) as *mut u8).add(64) as *mut [u8; 2]
 }
 
 // ---------------------------------------------------------------- SIMD helpers
@@ -243,11 +289,18 @@ unsafe fn prefetch_line(p: *const i16) {
 unsafe fn prefetch_l0_tiled(row: *const i16) {
     #[cfg(target_arch = "aarch64")]
     {
+        // Prefetch opening 1024B (8 x 128B cache lines) to hide SLC/DRAM latency on
+        // 15 MB (v6-1024) and 36 MB (v7-1536) L0 weight tables on Apple Silicon.
         let p0 = row as *const u8;
         std::arch::asm!(
             "prfm pldl1keep, [{p0}]",
             "prfm pldl1keep, [{p0}, #128]",
             "prfm pldl1keep, [{p0}, #256]",
+            "prfm pldl1keep, [{p0}, #384]",
+            "prfm pldl1keep, [{p0}, #512]",
+            "prfm pldl1keep, [{p0}, #640]",
+            "prfm pldl1keep, [{p0}, #768]",
+            "prfm pldl1keep, [{p0}, #896]",
             p0 = in(reg) p0,
             options(nostack, readonly, preserves_flags),
         );
@@ -259,7 +312,7 @@ unsafe fn prefetch_l0_tiled(row: *const i16) {
         _mm_prefetch(p0, _MM_HINT_T0);
         _mm_prefetch(p0.add(64), _MM_HINT_T0);
         _mm_prefetch(p0.add(128), _MM_HINT_T0);
-        _mm_prefetch(p0.add(192), _MM_HINT_T0);
+        _mm_prefetch(p0.add(X86_512), _MM_HINT_T0);
     }
     let _ = row;
 }
@@ -655,6 +708,20 @@ fn psqt_copy_sub2_add(
     }
 }
 
+/// Extract 8-bit non-zero chunk mask for 8 adjacent `u32` chunks (`xv0`, `xv1`)
+/// without cross-lane `addv` or GPR<->NEON popcount round-trips.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+unsafe fn neon_mask8(xv0: std::arch::aarch64::int8x16_t, xv1: std::arch::aarch64::int8x16_t) -> u64 {
+    use std::arch::aarch64::*;
+    let z0 = vceqzq_u32(vreinterpretq_u32_s8(xv0));
+    let z1 = vceqzq_u32(vreinterpretq_u32_s8(xv1));
+    let u16m = vuzp1q_u16(vreinterpretq_u16_u32(z0), vreinterpretq_u16_u32(z1));
+    let raw = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(u16m)), 0);
+    let nz_bytes = (!raw) & 0x0101_0101_0101_0101u64;
+    nz_bytes.wrapping_mul(0x0102_0408_1020_4080u64) >> 56
+}
+
 /// NEON fused single-pass helpers for 128-byte cache-line tiled `BulletDeepPsqt` layout:
 /// each 64-i16 (128B) tile stores `[lo[0..32], hi[0..32]]` back-to-back in a single Apple M6
 /// cache line, halving cold memory streams, halving `prfm` traffic, and freeing `hi` base regs.
@@ -665,18 +732,18 @@ unsafe fn neon_pairwise_nnz_slice(
     half: usize,
     base: usize,
     x_bytes: *mut i8,
-    nnz_ptr: *mut u16,
-    mut nnz_count: usize,
-) -> usize {
+    mask_u64: *mut u64,
+) {
     use std::arch::aarch64::*;
-    let bit_lo = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-    let bit_hi = vld1q_u32([16u32, 32, 64, 128].as_ptr());
-    let mut base_v = vdupq_n_u16(base as u16);
-    let step_v = vdupq_n_u16(8);
     let mut x_ptr = x_bytes.add(base * 4);
     let hl = half * 2;
+    let base_tile = base >> 3;
+    let n_tiles = hl >> 6;
+    let mut m_acc = if (base_tile & 7) != 0 { *mask_u64.add(base_tile >> 3) } else { 0u64 };
     let mut off = 0usize;
-    while off < hl {
+    let mut t_abs = base_tile;
+    let end_t = base_tile + n_tiles;
+    while t_abs < end_t {
         let lp = acc.add(off);
         let hp = lp.add(32);
         let p0 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(
@@ -701,20 +768,19 @@ unsafe fn neon_pairwise_nnz_slice(
         let xv1 = vreinterpretq_s8_u8(vcombine_u8(p2, p3));
         vst1q_s8(x_ptr.add(16), xv1);
 
-        let w0 = vreinterpretq_u32_s8(xv0);
-        let w1 = vreinterpretq_u32_s8(xv1);
-        let nz0 = vtstq_u32(w0, w0);
-        let nz1 = vtstq_u32(w1, w1);
-        let mask = vaddvq_u32(vorrq_u32(vandq_u32(nz0, bit_lo), vandq_u32(nz1, bit_hi))) as usize;
-        let idx_v = vaddq_u16(vld1q_u16(NNZ_TABLE.get_unchecked(mask).as_ptr()), base_v);
-        vst1q_u16(nnz_ptr.add(nnz_count), idx_v);
-        nnz_count += mask.count_ones() as usize;
-
-        base_v = vaddq_u16(base_v, step_v);
+        let mask = neon_mask8(xv0, xv1);
+        m_acc |= mask << ((t_abs & 7) * 8);
+        if (t_abs & 7) == 7 {
+            *mask_u64.add(t_abs >> 3) = m_acc;
+            m_acc = 0;
+        }
         x_ptr = x_ptr.add(32);
         off += 64;
+        t_abs += 1;
     }
-    nnz_count
+    if (end_t & 7) != 0 {
+        *mask_u64.add(end_t >> 3) = m_acc;
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
@@ -725,18 +791,18 @@ unsafe fn neon_copy_pairwise_nnz(
     half: usize,
     base: usize,
     x_bytes: *mut i8,
-    nnz_ptr: *mut u16,
-    mut nnz_count: usize,
-) -> usize {
+    mask_u64: *mut u64,
+) {
     use std::arch::aarch64::*;
-    let bit_lo = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-    let bit_hi = vld1q_u32([16u32, 32, 64, 128].as_ptr());
-    let mut base_v = vdupq_n_u16(base as u16);
-    let step_v = vdupq_n_u16(8);
     let mut x_ptr = x_bytes.add(base * 4);
     let hl = half * 2;
+    let base_tile = base >> 3;
+    let n_tiles = hl >> 6;
+    let mut m_acc = if (base_tile & 7) != 0 { *mask_u64.add(base_tile >> 3) } else { 0u64 };
     let mut off = 0usize;
-    while off < hl {
+    let mut t_abs = base_tile;
+    let end_t = base_tile + n_tiles;
+    while t_abs < end_t {
         let s = src.add(off);
         let d = dst.add(off);
         macro_rules! pair8 {
@@ -753,20 +819,19 @@ unsafe fn neon_copy_pairwise_nnz(
         let xv1 = vreinterpretq_s8_u8(vcombine_u8(pair8!(16), pair8!(24)));
         vst1q_s8(x_ptr.add(16), xv1);
 
-        let w0 = vreinterpretq_u32_s8(xv0);
-        let w1 = vreinterpretq_u32_s8(xv1);
-        let nz0 = vtstq_u32(w0, w0);
-        let nz1 = vtstq_u32(w1, w1);
-        let mask = vaddvq_u32(vorrq_u32(vandq_u32(nz0, bit_lo), vandq_u32(nz1, bit_hi))) as usize;
-        let idx_v = vaddq_u16(vld1q_u16(NNZ_TABLE.get_unchecked(mask).as_ptr()), base_v);
-        vst1q_u16(nnz_ptr.add(nnz_count), idx_v);
-        nnz_count += mask.count_ones() as usize;
-
-        base_v = vaddq_u16(base_v, step_v);
+        let mask = neon_mask8(xv0, xv1);
+        m_acc |= mask << ((t_abs & 7) * 8);
+        if (t_abs & 7) == 7 {
+            *mask_u64.add(t_abs >> 3) = m_acc;
+            m_acc = 0;
+        }
         x_ptr = x_ptr.add(32);
         off += 64;
+        t_abs += 1;
     }
-    nnz_count
+    if (end_t & 7) != 0 {
+        *mask_u64.add(end_t >> 3) = m_acc;
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
@@ -779,22 +844,21 @@ unsafe fn neon_copy_sub_add_pairwise_nnz(
     half: usize,
     base: usize,
     x_bytes: *mut i8,
-    nnz_ptr: *mut u16,
-    mut nnz_count: usize,
-) -> usize {
+    mask_u64: *mut u64,
+) {
     use std::arch::aarch64::*;
-    let bit_lo = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-    let bit_hi = vld1q_u32([16u32, 32, 64, 128].as_ptr());
-    let mut base_v = vdupq_n_u16(base as u16);
-    let step_v = vdupq_n_u16(8);
     let mut x_ptr = x_bytes.add(base * 4);
     let hl = half * 2;
+    let base_tile = base >> 3;
+    let n_tiles = hl >> 6;
+    let mut m_acc = if (base_tile & 7) != 0 { *mask_u64.add(base_tile >> 3) } else { 0u64 };
     let mut off = 0usize;
-    while off < hl {
-        if off + 192 < hl {
-            prefetch_line(sub.add(off + 192));
-            prefetch_line(add.add(off + 192));
-        }
+    let mut t_abs = base_tile;
+    let end_t = base_tile + n_tiles;
+    let pf_end = hl.saturating_sub(512);
+    while off < pf_end {
+        prefetch_line(sub.add(off + 512));
+        prefetch_line(add.add(off + 512));
         let s = src.add(off);
         let r = sub.add(off);
         let a = add.add(off);
@@ -821,20 +885,56 @@ unsafe fn neon_copy_sub_add_pairwise_nnz(
         let xv1 = block16!(16);
         vst1q_s8(x_ptr.add(16), xv1);
 
-        let w0 = vreinterpretq_u32_s8(xv0);
-        let w1 = vreinterpretq_u32_s8(xv1);
-        let nz0 = vtstq_u32(w0, w0);
-        let nz1 = vtstq_u32(w1, w1);
-        let mask = vaddvq_u32(vorrq_u32(vandq_u32(nz0, bit_lo), vandq_u32(nz1, bit_hi))) as usize;
-        let idx_v = vaddq_u16(vld1q_u16(NNZ_TABLE.get_unchecked(mask).as_ptr()), base_v);
-        vst1q_u16(nnz_ptr.add(nnz_count), idx_v);
-        nnz_count += mask.count_ones() as usize;
-
-        base_v = vaddq_u16(base_v, step_v);
+        let mask = neon_mask8(xv0, xv1);
+        m_acc |= mask << ((t_abs & 7) * 8);
+        if (t_abs & 7) == 7 {
+            *mask_u64.add(t_abs >> 3) = m_acc;
+            m_acc = 0;
+        }
         x_ptr = x_ptr.add(32);
         off += 64;
+        t_abs += 1;
     }
-    nnz_count
+    while t_abs < end_t {
+        let s = src.add(off);
+        let r = sub.add(off);
+        let a = add.add(off);
+        let d = dst.add(off);
+        macro_rules! block16 {
+            ($k:expr) => {{
+                let dl0 = vaddq_s16(vsubq_s16(vld1q_s16(s.add($k)), vld1q_s16(r.add($k))), vld1q_s16(a.add($k)));
+                let dl1 = vaddq_s16(vsubq_s16(vld1q_s16(s.add($k + 8)), vld1q_s16(r.add($k + 8))), vld1q_s16(a.add($k + 8)));
+                vst1q_s16(d.add($k), dl0);
+                vst1q_s16(d.add($k + 8), dl1);
+
+                let dh0 = vaddq_s16(vsubq_s16(vld1q_s16(s.add($k + 32)), vld1q_s16(r.add($k + 32))), vld1q_s16(a.add($k + 32)));
+                let dh1 = vaddq_s16(vsubq_s16(vld1q_s16(s.add($k + 40)), vld1q_s16(r.add($k + 40))), vld1q_s16(a.add($k + 40)));
+                vst1q_s16(d.add($k + 32), dh0);
+                vst1q_s16(d.add($k + 40), dh1);
+
+                let p0 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(dl0), vqmovun_s16(dh0))));
+                let p1 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(dl1), vqmovun_s16(dh1))));
+                vreinterpretq_s8_u8(vcombine_u8(p0, p1))
+            }};
+        }
+        let xv0 = block16!(0);
+        vst1q_s8(x_ptr, xv0);
+        let xv1 = block16!(16);
+        vst1q_s8(x_ptr.add(16), xv1);
+
+        let mask = neon_mask8(xv0, xv1);
+        m_acc |= mask << ((t_abs & 7) * 8);
+        if (t_abs & 7) == 7 {
+            *mask_u64.add(t_abs >> 3) = m_acc;
+            m_acc = 0;
+        }
+        x_ptr = x_ptr.add(32);
+        off += 64;
+        t_abs += 1;
+    }
+    if (end_t & 7) != 0 {
+        *mask_u64.add(end_t >> 3) = m_acc;
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
@@ -848,23 +948,22 @@ unsafe fn neon_copy_sub2_add_pairwise_nnz(
     half: usize,
     base: usize,
     x_bytes: *mut i8,
-    nnz_ptr: *mut u16,
-    mut nnz_count: usize,
-) -> usize {
+    mask_u64: *mut u64,
+) {
     use std::arch::aarch64::*;
-    let bit_lo = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-    let bit_hi = vld1q_u32([16u32, 32, 64, 128].as_ptr());
-    let mut base_v = vdupq_n_u16(base as u16);
-    let step_v = vdupq_n_u16(8);
     let mut x_ptr = x_bytes.add(base * 4);
     let hl = half * 2;
+    let base_tile = base >> 3;
+    let n_tiles = hl >> 6;
+    let mut m_acc = if (base_tile & 7) != 0 { *mask_u64.add(base_tile >> 3) } else { 0u64 };
     let mut off = 0usize;
-    while off < hl {
-        if off + 192 < hl {
-            prefetch_line(sub0.add(off + 192));
-            prefetch_line(sub1.add(off + 192));
-            prefetch_line(add.add(off + 192));
-        }
+    let mut t_abs = base_tile;
+    let end_t = base_tile + n_tiles;
+    let pf_end = hl.saturating_sub(512);
+    while off < pf_end {
+        prefetch_line(sub0.add(off + 512));
+        prefetch_line(sub1.add(off + 512));
+        prefetch_line(add.add(off + 512));
         let s = src.add(off);
         let r0 = sub0.add(off);
         let r1 = sub1.add(off);
@@ -892,29 +991,67 @@ unsafe fn neon_copy_sub2_add_pairwise_nnz(
         let xv1 = block16!(16);
         vst1q_s8(x_ptr.add(16), xv1);
 
-        let w0 = vreinterpretq_u32_s8(xv0);
-        let w1 = vreinterpretq_u32_s8(xv1);
-        let nz0 = vtstq_u32(w0, w0);
-        let nz1 = vtstq_u32(w1, w1);
-        let mask = vaddvq_u32(vorrq_u32(vandq_u32(nz0, bit_lo), vandq_u32(nz1, bit_hi))) as usize;
-        let idx_v = vaddq_u16(vld1q_u16(NNZ_TABLE.get_unchecked(mask).as_ptr()), base_v);
-        vst1q_u16(nnz_ptr.add(nnz_count), idx_v);
-        nnz_count += mask.count_ones() as usize;
-
-        base_v = vaddq_u16(base_v, step_v);
+        let mask = neon_mask8(xv0, xv1);
+        m_acc |= mask << ((t_abs & 7) * 8);
+        if (t_abs & 7) == 7 {
+            *mask_u64.add(t_abs >> 3) = m_acc;
+            m_acc = 0;
+        }
         x_ptr = x_ptr.add(32);
         off += 64;
+        t_abs += 1;
     }
-    nnz_count
+    while t_abs < end_t {
+        let s = src.add(off);
+        let r0 = sub0.add(off);
+        let r1 = sub1.add(off);
+        let a = add.add(off);
+        let d = dst.add(off);
+        macro_rules! block16 {
+            ($k:expr) => {{
+                let dl0 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(s.add($k)), vld1q_s16(r0.add($k))), vld1q_s16(r1.add($k))), vld1q_s16(a.add($k)));
+                let dl1 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(s.add($k + 8)), vld1q_s16(r0.add($k + 8))), vld1q_s16(r1.add($k + 8))), vld1q_s16(a.add($k + 8)));
+                vst1q_s16(d.add($k), dl0);
+                vst1q_s16(d.add($k + 8), dl1);
+
+                let dh0 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(s.add($k + 32)), vld1q_s16(r0.add($k + 32))), vld1q_s16(r1.add($k + 32))), vld1q_s16(a.add($k + 32)));
+                let dh1 = vaddq_s16(vsubq_s16(vsubq_s16(vld1q_s16(s.add($k + 40)), vld1q_s16(r0.add($k + 40))), vld1q_s16(r1.add($k + 40))), vld1q_s16(a.add($k + 40)));
+                vst1q_s16(d.add($k + 32), dh0);
+                vst1q_s16(d.add($k + 40), dh1);
+
+                let p0 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(dl0), vqmovun_s16(dh0))));
+                let p1 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(dl1), vqmovun_s16(dh1))));
+                vreinterpretq_s8_u8(vcombine_u8(p0, p1))
+            }};
+        }
+        let xv0 = block16!(0);
+        vst1q_s8(x_ptr, xv0);
+        let xv1 = block16!(16);
+        vst1q_s8(x_ptr.add(16), xv1);
+
+        let mask = neon_mask8(xv0, xv1);
+        m_acc |= mask << ((t_abs & 7) * 8);
+        if (t_abs & 7) == 7 {
+            *mask_u64.add(t_abs >> 3) = m_acc;
+            m_acc = 0;
+        }
+        x_ptr = x_ptr.add(32);
+        off += 64;
+        t_abs += 1;
+    }
+    if (end_t & 7) != 0 {
+        *mask_u64.add(end_t >> 3) = m_acc;
+    }
 }
 
 /// NEON fused single-pass register-tiled kernel for multi-ply walkback and Finny refreshes:
-/// reads `src_acc` ONCE per 128-byte tile (`lo[0..32]` + `hi[0..32]`), applies all `rem_ptrs`
-/// and `add_ptrs` in 8 NEON registers, writes `dst_acc` (and `fe_acc` when `WRITE_FE`) ONCE,
-/// and immediately emits pairwise activations + NNZ compaction from registers.
+/// reads `src_acc` ONCE per 128-byte tile (`lo[0..32]` + `hi[0..32]`), applies `rem_ptrs`
+/// and `add_ptrs` 2 rows at a time in 8 NEON registers (doubling cold L0 MLP and halving
+/// dependency chain depth), writes `dst_acc` (and `fe_acc` when `WRITE_FE`) ONCE, and
+/// immediately emits pairwise activations + u64 bitmask from registers.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-unsafe fn neon_tiled_apply_pairwise_nnz<const WRITE_FE: bool>(
+unsafe fn neon_tiled_apply_pairwise_nnz<const WRITE_FE: bool, const PREFETCH_HEAD: bool>(
     dst: *mut i16,
     fe_dst: *mut i16,
     src: *const i16,
@@ -923,119 +1060,168 @@ unsafe fn neon_tiled_apply_pairwise_nnz<const WRITE_FE: bool>(
     half: usize,
     base: usize,
     x_bytes: *mut i8,
-    nnz_ptr: *mut u16,
-    mut nnz_count: usize,
-) -> usize {
+    mask_u64: *mut u64,
+) {
     use std::arch::aarch64::*;
-    let bit_lo = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-    let bit_hi = vld1q_u32([16u32, 32, 64, 128].as_ptr());
-    let mut base_v = vdupq_n_u16(base as u16);
-    let step_v = vdupq_n_u16(8);
     let mut x_ptr = x_bytes.add(base * 4);
     let hl = half * 2;
+    let base_tile = base >> 3;
+    let n_tiles = hl >> 6;
+    let mut m_acc = if (base_tile & 7) != 0 { *mask_u64.add(base_tile >> 3) } else { 0u64 };
 
-    // Prefetch opening 384B (first 3 [lo,hi] cache lines) of up to 8 cold L0 rows.
-    let mut pf = 0usize;
-    for &rp in rem_ptrs {
-        if pf >= 8 { break; }
-        prefetch_l0_tiled(rp);
-        pf += 1;
-    }
-    for &ap in add_ptrs {
-        if pf >= 8 { break; }
-        prefetch_l0_tiled(ap);
-        pf += 1;
-    }
-
-    let mut off = 0usize;
-    while off < hl {
-        let do_pf = off + 192 < hl;
-        let s = src.add(off);
-        let mut lo0 = vld1q_s16(s);
-        let mut lo1 = vld1q_s16(s.add(8));
-        let mut lo2 = vld1q_s16(s.add(16));
-        let mut lo3 = vld1q_s16(s.add(24));
-        let mut hi0 = vld1q_s16(s.add(32));
-        let mut hi1 = vld1q_s16(s.add(40));
-        let mut hi2 = vld1q_s16(s.add(48));
-        let mut hi3 = vld1q_s16(s.add(56));
-
-        if do_pf {
-            for &rp in rem_ptrs {
-                prefetch_line(rp.add(off + 192));
-            }
-            for &ap in add_ptrs {
-                prefetch_line(ap.add(off + 192));
-            }
-        }
+    if PREFETCH_HEAD {
+        let mut pf = 0usize;
         for &rp in rem_ptrs {
-            let r = rp.add(off);
-            lo0 = vsubq_s16(lo0, vld1q_s16(r));
-            lo1 = vsubq_s16(lo1, vld1q_s16(r.add(8)));
-            lo2 = vsubq_s16(lo2, vld1q_s16(r.add(16)));
-            lo3 = vsubq_s16(lo3, vld1q_s16(r.add(24)));
-            hi0 = vsubq_s16(hi0, vld1q_s16(r.add(32)));
-            hi1 = vsubq_s16(hi1, vld1q_s16(r.add(40)));
-            hi2 = vsubq_s16(hi2, vld1q_s16(r.add(48)));
-            hi3 = vsubq_s16(hi3, vld1q_s16(r.add(56)));
+            if pf >= 8 { break; }
+            prefetch_l0_tiled(rp);
+            pf += 1;
         }
         for &ap in add_ptrs {
-            let a = ap.add(off);
-            lo0 = vaddq_s16(lo0, vld1q_s16(a));
-            lo1 = vaddq_s16(lo1, vld1q_s16(a.add(8)));
-            lo2 = vaddq_s16(lo2, vld1q_s16(a.add(16)));
-            lo3 = vaddq_s16(lo3, vld1q_s16(a.add(24)));
-            hi0 = vaddq_s16(hi0, vld1q_s16(a.add(32)));
-            hi1 = vaddq_s16(hi1, vld1q_s16(a.add(40)));
-            hi2 = vaddq_s16(hi2, vld1q_s16(a.add(48)));
-            hi3 = vaddq_s16(hi3, vld1q_s16(a.add(56)));
+            if pf >= 8 { break; }
+            prefetch_l0_tiled(ap);
+            pf += 1;
         }
-
-        if WRITE_FE {
-            let f = fe_dst.add(off);
-            vst1q_s16(f, lo0);
-            vst1q_s16(f.add(8), lo1);
-            vst1q_s16(f.add(16), lo2);
-            vst1q_s16(f.add(24), lo3);
-            vst1q_s16(f.add(32), hi0);
-            vst1q_s16(f.add(40), hi1);
-            vst1q_s16(f.add(48), hi2);
-            vst1q_s16(f.add(56), hi3);
-        }
-        let d = dst.add(off);
-        vst1q_s16(d, lo0);
-        vst1q_s16(d.add(8), lo1);
-        vst1q_s16(d.add(16), lo2);
-        vst1q_s16(d.add(24), lo3);
-        vst1q_s16(d.add(32), hi0);
-        vst1q_s16(d.add(40), hi1);
-        vst1q_s16(d.add(48), hi2);
-        vst1q_s16(d.add(56), hi3);
-
-        let p0 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo0), vqmovun_s16(hi0))));
-        let p1 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo1), vqmovun_s16(hi1))));
-        let xv0 = vreinterpretq_s8_u8(vcombine_u8(p0, p1));
-        vst1q_s8(x_ptr, xv0);
-
-        let p2 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo2), vqmovun_s16(hi2))));
-        let p3 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo3), vqmovun_s16(hi3))));
-        let xv1 = vreinterpretq_s8_u8(vcombine_u8(p2, p3));
-        vst1q_s8(x_ptr.add(16), xv1);
-
-        let w0 = vreinterpretq_u32_s8(xv0);
-        let w1 = vreinterpretq_u32_s8(xv1);
-        let nz0 = vtstq_u32(w0, w0);
-        let nz1 = vtstq_u32(w1, w1);
-        let mask = vaddvq_u32(vorrq_u32(vandq_u32(nz0, bit_lo), vandq_u32(nz1, bit_hi))) as usize;
-        let idx_v = vaddq_u16(vld1q_u16(NNZ_TABLE.get_unchecked(mask).as_ptr()), base_v);
-        vst1q_u16(nnz_ptr.add(nnz_count), idx_v);
-        nnz_count += mask.count_ones() as usize;
-
-        base_v = vaddq_u16(base_v, step_v);
-        x_ptr = x_ptr.add(32);
-        off += 64;
     }
-    nnz_count
+
+    let n_rem = rem_ptrs.len();
+    let n_add = add_ptrs.len();
+    let rp_base = rem_ptrs.as_ptr();
+    let ap_base = add_ptrs.as_ptr();
+    let pf_end = hl.saturating_sub(512);
+    let mut off = 0usize;
+    let mut t_abs = base_tile;
+    let end_t = base_tile + n_tiles;
+
+    macro_rules! tile_body {
+        ($do_pf:expr) => {{
+            let s = src.add(off);
+            let mut lo0 = vld1q_s16(s);
+            let mut lo1 = vld1q_s16(s.add(8));
+            let mut lo2 = vld1q_s16(s.add(16));
+            let mut lo3 = vld1q_s16(s.add(24));
+            let mut hi0 = vld1q_s16(s.add(32));
+            let mut hi1 = vld1q_s16(s.add(40));
+            let mut hi2 = vld1q_s16(s.add(48));
+            let mut hi3 = vld1q_s16(s.add(56));
+
+            let mut ri = 0usize;
+            while ri + 1 < n_rem {
+                let r0 = (*rp_base.add(ri)).add(off);
+                let r1 = (*rp_base.add(ri + 1)).add(off);
+                if $do_pf {
+                    prefetch_line(r0.add(512));
+                    prefetch_line(r1.add(512));
+                }
+                lo0 = vsubq_s16(lo0, vaddq_s16(vld1q_s16(r0), vld1q_s16(r1)));
+                lo1 = vsubq_s16(lo1, vaddq_s16(vld1q_s16(r0.add(8)), vld1q_s16(r1.add(8))));
+                lo2 = vsubq_s16(lo2, vaddq_s16(vld1q_s16(r0.add(16)), vld1q_s16(r1.add(16))));
+                lo3 = vsubq_s16(lo3, vaddq_s16(vld1q_s16(r0.add(24)), vld1q_s16(r1.add(24))));
+                hi0 = vsubq_s16(hi0, vaddq_s16(vld1q_s16(r0.add(32)), vld1q_s16(r1.add(32))));
+                hi1 = vsubq_s16(hi1, vaddq_s16(vld1q_s16(r0.add(40)), vld1q_s16(r1.add(40))));
+                hi2 = vsubq_s16(hi2, vaddq_s16(vld1q_s16(r0.add(48)), vld1q_s16(r1.add(48))));
+                hi3 = vsubq_s16(hi3, vaddq_s16(vld1q_s16(r0.add(56)), vld1q_s16(r1.add(56))));
+                ri += 2;
+            }
+            if ri < n_rem {
+                let r = (*rp_base.add(ri)).add(off);
+                if $do_pf {
+                    prefetch_line(r.add(512));
+                }
+                lo0 = vsubq_s16(lo0, vld1q_s16(r));
+                lo1 = vsubq_s16(lo1, vld1q_s16(r.add(8)));
+                lo2 = vsubq_s16(lo2, vld1q_s16(r.add(16)));
+                lo3 = vsubq_s16(lo3, vld1q_s16(r.add(24)));
+                hi0 = vsubq_s16(hi0, vld1q_s16(r.add(32)));
+                hi1 = vsubq_s16(hi1, vld1q_s16(r.add(40)));
+                hi2 = vsubq_s16(hi2, vld1q_s16(r.add(48)));
+                hi3 = vsubq_s16(hi3, vld1q_s16(r.add(56)));
+            }
+
+            let mut ai = 0usize;
+            while ai + 1 < n_add {
+                let a0 = (*ap_base.add(ai)).add(off);
+                let a1 = (*ap_base.add(ai + 1)).add(off);
+                if $do_pf {
+                    prefetch_line(a0.add(512));
+                    prefetch_line(a1.add(512));
+                }
+                lo0 = vaddq_s16(lo0, vaddq_s16(vld1q_s16(a0), vld1q_s16(a1)));
+                lo1 = vaddq_s16(lo1, vaddq_s16(vld1q_s16(a0.add(8)), vld1q_s16(a1.add(8))));
+                lo2 = vaddq_s16(lo2, vaddq_s16(vld1q_s16(a0.add(16)), vld1q_s16(a1.add(16))));
+                lo3 = vaddq_s16(lo3, vaddq_s16(vld1q_s16(a0.add(24)), vld1q_s16(a1.add(24))));
+                hi0 = vaddq_s16(hi0, vaddq_s16(vld1q_s16(a0.add(32)), vld1q_s16(a1.add(32))));
+                hi1 = vaddq_s16(hi1, vaddq_s16(vld1q_s16(a0.add(40)), vld1q_s16(a1.add(40))));
+                hi2 = vaddq_s16(hi2, vaddq_s16(vld1q_s16(a0.add(48)), vld1q_s16(a1.add(48))));
+                hi3 = vaddq_s16(hi3, vaddq_s16(vld1q_s16(a0.add(56)), vld1q_s16(a1.add(56))));
+                ai += 2;
+            }
+            if ai < n_add {
+                let a = (*ap_base.add(ai)).add(off);
+                if $do_pf {
+                    prefetch_line(a.add(512));
+                }
+                lo0 = vaddq_s16(lo0, vld1q_s16(a));
+                lo1 = vaddq_s16(lo1, vld1q_s16(a.add(8)));
+                lo2 = vaddq_s16(lo2, vld1q_s16(a.add(16)));
+                lo3 = vaddq_s16(lo3, vld1q_s16(a.add(24)));
+                hi0 = vaddq_s16(hi0, vld1q_s16(a.add(32)));
+                hi1 = vaddq_s16(hi1, vld1q_s16(a.add(40)));
+                hi2 = vaddq_s16(hi2, vld1q_s16(a.add(48)));
+                hi3 = vaddq_s16(hi3, vld1q_s16(a.add(56)));
+            }
+
+            if WRITE_FE {
+                let f = fe_dst.add(off);
+                vst1q_s16(f, lo0);
+                vst1q_s16(f.add(8), lo1);
+                vst1q_s16(f.add(16), lo2);
+                vst1q_s16(f.add(24), lo3);
+                vst1q_s16(f.add(32), hi0);
+                vst1q_s16(f.add(40), hi1);
+                vst1q_s16(f.add(48), hi2);
+                vst1q_s16(f.add(56), hi3);
+            }
+            let d = dst.add(off);
+            vst1q_s16(d, lo0);
+            vst1q_s16(d.add(8), lo1);
+            vst1q_s16(d.add(16), lo2);
+            vst1q_s16(d.add(24), lo3);
+            vst1q_s16(d.add(32), hi0);
+            vst1q_s16(d.add(40), hi1);
+            vst1q_s16(d.add(48), hi2);
+            vst1q_s16(d.add(56), hi3);
+
+            let p0 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo0), vqmovun_s16(hi0))));
+            let p1 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo1), vqmovun_s16(hi1))));
+            let xv0 = vreinterpretq_s8_u8(vcombine_u8(p0, p1));
+            vst1q_s8(x_ptr, xv0);
+
+            let p2 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo2), vqmovun_s16(hi2))));
+            let p3 = vrshrn_n_u16::<8>(vshrq_n_u16::<1>(vmull_u8(vqmovun_s16(lo3), vqmovun_s16(hi3))));
+            let xv1 = vreinterpretq_s8_u8(vcombine_u8(p2, p3));
+            vst1q_s8(x_ptr.add(16), xv1);
+
+            let mask = neon_mask8(xv0, xv1);
+            m_acc |= mask << ((t_abs & 7) * 8);
+            if (t_abs & 7) == 7 {
+                *mask_u64.add(t_abs >> 3) = m_acc;
+                m_acc = 0;
+            }
+            x_ptr = x_ptr.add(32);
+            off += 64;
+            t_abs += 1;
+        }};
+    }
+
+    while off < pf_end {
+        tile_body!(true);
+    }
+    while t_abs < end_t {
+        tile_body!(false);
+    }
+    if (end_t & 7) != 0 {
+        *mask_u64.add(end_t >> 3) = m_acc;
+    }
 }
 
 /// Pairwise activate 128B-tiled `[hl]` i16 accumulator (`[lo_32, hi_32, ...]`) into `[hl/2]` i8.
@@ -1539,7 +1725,15 @@ impl V5Net {
     }
 
     #[inline]
-    fn refresh_persp(&self, pos: &Position, persp: usize, gen: u64, entries: &mut [V5FinnyEntry]) -> usize {
+    fn refresh_persp(
+        &self,
+        pos: &Position,
+        persp: usize,
+        gen: u64,
+        stride: usize,
+        finny_acc: &mut [Tile128],
+        finny_meta: &mut [V5FinnyMeta],
+    ) -> usize {
         let hl = self.hl;
         let ksq = pos.king_sq[persp];
         let ok = (ksq as usize) ^ (persp * 56);
@@ -1549,9 +1743,12 @@ impl V5Net {
         let p_xor = (persp * 56) ^ flip;
         let base_bucket = bucket * 768;
         let slot = (persp * 2 + mirror) * self.input_buckets + bucket;
-        let fe = &mut entries[slot];
+        let fe = &mut finny_meta[slot];
+        let acc_slice = unsafe {
+            std::slice::from_raw_parts_mut((finny_acc.as_mut_ptr() as *mut i16).add(slot * stride), hl)
+        };
         if fe.generation != gen {
-            fe.acc[..hl].copy_from_slice(&self.l0b[..hl]);
+            acc_slice.copy_from_slice(&self.l0b[..hl]);
             fe.psqt = [0; OUTPUT_BUCKETS];
             fe.bb = [0; 12];
             fe.generation = gen;
@@ -1601,7 +1798,7 @@ impl V5Net {
         let mut ai = 0usize;
         while ri + 1 < n_rem && ai + 1 < n_add {
             acc_sub2_add2_inplace(
-                &mut fe.acc,
+                acc_slice,
                 &self.l0w[rems[ri] * hl..],
                 &self.l0w[rems[ri + 1] * hl..],
                 &self.l0w[adds[ai] * hl..],
@@ -1612,13 +1809,13 @@ impl V5Net {
             ai += 2;
         }
         while ri < n_rem && ai < n_add {
-            acc_sub_add_inplace(&mut fe.acc, &self.l0w[rems[ri] * hl..], &self.l0w[adds[ai] * hl..], hl);
+            acc_sub_add_inplace(acc_slice, &self.l0w[rems[ri] * hl..], &self.l0w[adds[ai] * hl..], hl);
             ri += 1;
             ai += 1;
         }
         while ai + 3 < n_add {
             acc_add4_inplace(
-                &mut fe.acc,
+                acc_slice,
                 &self.l0w[adds[ai] * hl..],
                 &self.l0w[adds[ai + 1] * hl..],
                 &self.l0w[adds[ai + 2] * hl..],
@@ -1628,19 +1825,16 @@ impl V5Net {
             ai += 4;
         }
         while ri < n_rem {
-            acc_sub_inplace(&mut fe.acc, &self.l0w[rems[ri] * hl..], hl);
+            acc_sub_inplace(acc_slice, &self.l0w[rems[ri] * hl..], hl);
             ri += 1;
         }
         while ai < n_add {
-            acc_add_inplace(&mut fe.acc, &self.l0w[adds[ai] * hl..], hl);
+            acc_add_inplace(acc_slice, &self.l0w[adds[ai] * hl..], hl);
             ai += 1;
         }
         slot
     }
 
-    /// NEON fused single-pass Finny refresh + copy to `dst_acc` + pairwise NNZ compaction.
-    /// Reads `fe.acc` (or `l0b` if cold) ONCE, updates `fe.acc` and `dst_acc` ONCE, updates
-    /// `psqt` in two NEON registers, and emits pairwise+NNZ directly from registers.
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
     #[inline]
     unsafe fn neon_refresh_copy_pairwise_nnz(
@@ -1649,14 +1843,14 @@ impl V5Net {
         ksq: u8,
         persp: usize,
         gen: u64,
-        entries: &mut [V5FinnyEntry],
+        finny_acc: *mut i16,
+        finny_meta: &mut [V5FinnyMeta],
         dst_acc: *mut i16,
-        dst_psqt: &mut [i32; OUTPUT_BUCKETS],
+        dst_psqt: *mut [i32; OUTPUT_BUCKETS],
         base_chunk: usize,
         x_bytes: *mut i8,
-        nnz_ptr: *mut u16,
-        nnz_count: usize,
-    ) -> usize {
+        mask_u64: *mut u64,
+    ) {
         use std::arch::aarch64::*;
         let hl = self.hl;
         let half = hl / 2;
@@ -1667,8 +1861,12 @@ impl V5Net {
         let p_xor = (persp * 56) ^ flip;
         let base_bucket = bucket * 768;
         let slot = (persp * 2 + mirror) * self.input_buckets + bucket;
-        let fe = &mut entries[slot];
+        let fe = finny_meta.get_unchecked_mut(slot);
+        let fe_acc = finny_acc.add(slot * hl);
         let cold = fe.generation != gen;
+        if !cold {
+            prefetch_l0_tiled(fe_acc);
+        }
         let (mut pq0, mut pq1) = if cold {
             fe.bb = [0; 12];
             fe.generation = gen;
@@ -1683,6 +1881,7 @@ impl V5Net {
         let mut add_ptrs = [std::ptr::null::<i16>(); 32];
         let mut n_rem = 0usize;
         let mut n_add = 0usize;
+        let mut pf = 0usize;
         for pc in 0..12u8 {
             let old = fe.bb[pc as usize];
             let cur = bb[pc as usize];
@@ -1695,7 +1894,12 @@ impl V5Net {
             while rem != 0 {
                 let s = pop_lsb(&mut rem) as usize;
                 let feat = pc_base + (s ^ p_xor);
-                *rem_ptrs.get_unchecked_mut(n_rem) = l0_base.add(feat * hl);
+                let rp = l0_base.add(feat * hl);
+                if pf < 8 {
+                    prefetch_l0_tiled(rp);
+                    pf += 1;
+                }
+                *rem_ptrs.get_unchecked_mut(n_rem) = rp;
                 n_rem += 1;
                 let pw = psqt_base.add(feat * OUTPUT_BUCKETS);
                 pq0 = vsubq_s32(pq0, vld1q_s32(pw));
@@ -1705,7 +1909,12 @@ impl V5Net {
             while add != 0 {
                 let s = pop_lsb(&mut add) as usize;
                 let feat = pc_base + (s ^ p_xor);
-                *add_ptrs.get_unchecked_mut(n_add) = l0_base.add(feat * hl);
+                let ap = l0_base.add(feat * hl);
+                if pf < 8 {
+                    prefetch_l0_tiled(ap);
+                    pf += 1;
+                }
+                *add_ptrs.get_unchecked_mut(n_add) = ap;
                 n_add += 1;
                 let pw = psqt_base.add(feat * OUTPUT_BUCKETS);
                 pq0 = vaddq_s32(pq0, vld1q_s32(pw));
@@ -1715,33 +1924,32 @@ impl V5Net {
         }
         vst1q_s32(fe.psqt.as_mut_ptr(), pq0);
         vst1q_s32(fe.psqt.as_mut_ptr().add(4), pq1);
-        vst1q_s32(dst_psqt.as_mut_ptr(), pq0);
-        vst1q_s32(dst_psqt.as_mut_ptr().add(4), pq1);
+        vst1q_s32(dst_psqt as *mut i32, pq0);
+        vst1q_s32((dst_psqt as *mut i32).add(4), pq1);
 
         if !cold && n_rem == 0 && n_add == 0 {
-            return neon_copy_pairwise_nnz(
+            neon_copy_pairwise_nnz(
                 dst_acc,
-                fe.acc.as_ptr(),
+                fe_acc,
                 half,
                 base_chunk,
                 x_bytes,
-                nnz_ptr,
-                nnz_count,
+                mask_u64,
             );
+            return;
         }
-        let src_acc = if cold { self.l0b.as_ptr() } else { fe.acc.as_ptr() };
-        neon_tiled_apply_pairwise_nnz::<true>(
+        let src_acc = if cold { self.l0b.as_ptr() } else { fe_acc };
+        neon_tiled_apply_pairwise_nnz::<true, false>(
             dst_acc,
-            fe.acc.as_mut_ptr(),
+            fe_acc,
             src_acc,
             &rem_ptrs[..n_rem],
             &add_ptrs[..n_add],
             half,
             base_chunk,
             x_bytes,
-            nnz_ptr,
-            nnz_count,
-        )
+            mask_u64,
+        );
     }
 
     #[inline]
@@ -1759,81 +1967,101 @@ impl V5Net {
     pub fn evaluate_with_finny(&self, pos: &mut Position, finny: &mut V5Finny) -> i32 {
         let hl = self.hl;
         let gen = GENERATION.load(Ordering::Relaxed);
-        if finny.gen != gen {
-            finny.gen = gen;
-            finny.token = next_finny_token();
+        let cfg_key = (gen << 24) | ((self.input_buckets as u64) << 16) | (hl as u64);
+        if finny.cfg_key != cfg_key {
+            finny.configure(self.input_buckets, hl, cfg_key);
         }
         let tok = finny.token;
+        let stride = finny.stride;
+        let ply_stride = finny.ply_i16_stride;
         let ply = pos.history.len();
-        if pos.nnue_dirty.len() <= ply || finny.stack.len() <= ply {
+        if pos.nnue_dirty.len() <= ply || finny.stack_cap <= ply {
             grow_v5_stacks(pos, finny, ply);
         }
         let stm = pos.stm.idx();
         let pieces = pos.occ[2].count_ones() as usize;
         let bkt = (pieces.saturating_sub(2) / 4).min(OUTPUT_BUCKETS - 1);
         let has_psqt = self.kind == V5Kind::BulletDeepPsqt;
+        let stack_base = finny.stack_acc.as_mut_ptr() as *mut i16;
 
-        if pos.nnue_dirty[ply].v5_valid == tok {
-            let cur = &finny.stack[ply];
-            let pd = if has_psqt {
-                (cur.psqt[stm][bkt].wrapping_sub(cur.psqt[stm ^ 1][bkt]) as f32) * INV_PSQT_Q
-            } else {
-                0.0
-            };
-            #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-            if has_psqt {
-                let half = hl / 2;
-                unsafe {
-                    let x_u32 = finny.scratch.x_u32.as_mut_ptr();
-                    let x_bytes = x_u32 as *mut i8;
-                    let nnz_ptr = finny.scratch.nnz.as_mut_ptr();
-                    let mut nnz_count = neon_pairwise_nnz_slice(cur.acc[stm].as_ptr(), half, 0, x_bytes, nnz_ptr, 0);
-                    nnz_count = neon_pairwise_nnz_slice(cur.acc[stm ^ 1].as_ptr(), half, half / 4, x_bytes, nnz_ptr, nnz_count);
-                    return self.evaluate_from_nnz_neon(x_u32, nnz_ptr, nnz_count, pd, bkt);
-                }
-            }
-            return self.evaluate_pair(&cur.acc[stm][..hl], &cur.acc[stm ^ 1][..hl], pd, pieces);
-        }
-
-        // Fast 1-ply incremental path (including walking back over null moves).
-        let mut src_ply = ply;
-        while src_ply > 0 && pos.nnue_dirty[src_ply - 1].v5_valid != tok {
-            let dp = pos.nnue_dirty[src_ply - 1];
-            if dp.n == 0 && !dp.king_moved[0] && !dp.king_moved[1] {
-                src_ply -= 1;
-            } else {
-                break;
-            }
-        }
-        if src_ply > 0 && pos.nnue_dirty[src_ply - 1].v5_valid == tok {
-            let anc_idx = src_ply - 1;
-            let d = pos.nnue_dirty[ply];
-            if d.n == 0 && !d.king_moved[0] && !d.king_moved[1] {
-                let prev = &finny.stack[anc_idx];
+        let dirty_ptr = pos.nnue_dirty.as_mut_ptr();
+        let d_cur = unsafe { *dirty_ptr.add(ply) };
+        if d_cur.v5_valid == tok {
+            unsafe {
+                let cur_p = stack_base.add(ply * ply_stride);
+                let cur_psqt = ply_psqt_ptr(cur_p, stride);
                 let pd = if has_psqt {
-                    (prev.psqt[stm][bkt].wrapping_sub(prev.psqt[stm ^ 1][bkt]) as f32) * INV_PSQT_Q
+                    ((*cur_psqt.add(stm))[bkt].wrapping_sub((*cur_psqt.add(stm ^ 1))[bkt]) as f32) * INV_PSQT_Q
                 } else {
                     0.0
                 };
                 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
                 if has_psqt {
                     let half = hl / 2;
-                    unsafe {
+                    let x_u32 = finny.scratch.x_u32.as_mut_ptr();
+                    let x_bytes = x_u32 as *mut i8;
+                    let mask_u64 = finny.scratch.masks.as_mut_ptr();
+                    let nnz_ptr = finny.scratch.nnz.as_mut_ptr();
+                    neon_pairwise_nnz_slice(cur_p.add(stm * hl), half, 0, x_bytes, mask_u64);
+                    neon_pairwise_nnz_slice(cur_p.add((stm ^ 1) * hl), half, half / 4, x_bytes, mask_u64);
+                    return self.evaluate_from_nnz_neon(x_u32, mask_u64, nnz_ptr, pd, bkt);
+                }
+                let us = std::slice::from_raw_parts(cur_p.add(stm * stride), hl);
+                let th = std::slice::from_raw_parts(cur_p.add((stm ^ 1) * stride), hl);
+                return self.evaluate_pair(us, th, pd, pieces);
+            }
+        }
+
+        // Fast 1-ply incremental path (including walking back over null moves).
+        let mut src_ply = ply;
+        let mut anc_valid = false;
+        while src_ply > 0 {
+            let dp = unsafe { *dirty_ptr.add(src_ply - 1) };
+            if dp.v5_valid == tok {
+                anc_valid = true;
+                break;
+            }
+            if dp.n == 0 && !dp.king_moved[0] && !dp.king_moved[1] {
+                src_ply -= 1;
+            } else {
+                break;
+            }
+        }
+        if anc_valid {
+            let anc_idx = src_ply - 1;
+            let d = d_cur;
+            if d.n == 0 && !d.king_moved[0] && !d.king_moved[1] {
+                unsafe {
+                    let prev_p = stack_base.add(anc_idx * ply_stride);
+                    let prev_psqt = ply_psqt_ptr(prev_p, stride);
+                    let pd = if has_psqt {
+                        ((*prev_psqt.add(stm))[bkt].wrapping_sub((*prev_psqt.add(stm ^ 1))[bkt]) as f32) * INV_PSQT_Q
+                    } else {
+                        0.0
+                    };
+                    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+                    if has_psqt {
+                        let half = hl / 2;
                         let x_u32 = finny.scratch.x_u32.as_mut_ptr();
                         let x_bytes = x_u32 as *mut i8;
+                        let mask_u64 = finny.scratch.masks.as_mut_ptr();
                         let nnz_ptr = finny.scratch.nnz.as_mut_ptr();
-                        let mut nnz_count = neon_pairwise_nnz_slice(prev.acc[stm].as_ptr(), half, 0, x_bytes, nnz_ptr, 0);
-                        nnz_count = neon_pairwise_nnz_slice(prev.acc[stm ^ 1].as_ptr(), half, half / 4, x_bytes, nnz_ptr, nnz_count);
-                        return self.evaluate_from_nnz_neon(x_u32, nnz_ptr, nnz_count, pd, bkt);
+                        neon_pairwise_nnz_slice(prev_p.add(stm * hl), half, 0, x_bytes, mask_u64);
+                        neon_pairwise_nnz_slice(prev_p.add((stm ^ 1) * hl), half, half / 4, x_bytes, mask_u64);
+                        return self.evaluate_from_nnz_neon(x_u32, mask_u64, nnz_ptr, pd, bkt);
                     }
+                    let us = std::slice::from_raw_parts(prev_p.add(stm * stride), hl);
+                    let th = std::slice::from_raw_parts(prev_p.add((stm ^ 1) * stride), hl);
+                    return self.evaluate_pair(us, th, pd, pieces);
                 }
-                return self.evaluate_pair(&prev.acc[stm][..hl], &prev.acc[stm ^ 1][..hl], pd, pieces);
             }
             let is_quiet = d.n == 2 && !d.changes[0].2 && d.changes[1].2;
             let is_cap = d.n == 3 && !d.changes[0].2 && !d.changes[1].2 && d.changes[2].2;
             if is_quiet || is_cap {
                 let king_sq = pos.king_sq;
-                let anc_ksq = finny.stack[anc_idx].king_sq;
+                let src_base = unsafe { stack_base.add(anc_idx * ply_stride) };
+                let dst_base = unsafe { stack_base.add(ply * ply_stride) };
+                let anc_ksq = unsafe { *ply_king_ptr(src_base, stride) };
                 let can_inc = |p: usize| -> bool {
                     if !d.king_moved[p] {
                         return true;
@@ -1845,15 +2073,22 @@ impl V5Net {
                 };
                 let reuse = [can_inc(0), can_inc(1)];
                 if reuse[0] || reuse[1] {
-                    // Precompute L0 feature indices for reusable perspectives and prefetch
-                    // the second (ntm) perspective's cold L0 rows before running stm.
+                    // Precompute bucket/mirror/feature indices once per perspective (saves 4 table lookups).
                     let mut f_idx = [[0usize; 3]; 2];
+                    let (c0, c1, c2) = (d.changes[0], d.changes[1], d.changes[2]);
                     for persp in 0..2 {
                         if reuse[persp] {
-                            f_idx[persp][0] = self.feature(d.changes[0].0, d.changes[0].1, king_sq[persp], persp);
-                            f_idx[persp][1] = self.feature(d.changes[1].0, d.changes[1].1, king_sq[persp], persp);
+                            let ok = (king_sq[persp] as usize) ^ (persp * 56);
+                            let flip = if (ok & 7) > 3 { 7usize } else { 0usize };
+                            let p_xor = (persp * 56) ^ flip;
+                            let base_bucket = self.bucket_table[ok] * 768;
+                            let t0 = (piece_color(c0.0).idx() != persp) as usize;
+                            let t1 = (piece_color(c1.0).idx() != persp) as usize;
+                            f_idx[persp][0] = base_bucket + t0 * 384 + piece_type(c0.0) * 64 + ((c0.1 as usize) ^ p_xor);
+                            f_idx[persp][1] = base_bucket + t1 * 384 + piece_type(c1.0) * 64 + ((c1.1 as usize) ^ p_xor);
                             if !is_quiet {
-                                f_idx[persp][2] = self.feature(d.changes[2].0, d.changes[2].1, king_sq[persp], persp);
+                                let t2 = (piece_color(c2.0).idx() != persp) as usize;
+                                f_idx[persp][2] = base_bucket + t2 * 384 + piece_type(c2.0) * 64 + ((c2.1 as usize) ^ p_xor);
                             }
                         }
                     }
@@ -1877,87 +2112,89 @@ impl V5Net {
                         }
                     }
 
-                    // Fused single-pass NEON path: update dst.acc (or refresh Finny directly)
-                    // AND compute pairwise+NNZ in registers without ever re-reading dst.acc!
+                    // Fused single-pass NEON path: update dst_acc (or refresh Finny directly)
+                    // AND compute pairwise+NNZ in registers without ever re-reading dst_acc!
                     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
                     if has_psqt {
                         let bb_ref = &pos.bb;
-                        let entries = &mut finny.entries;
+                        let finny_acc_ptr = finny.finny_acc.as_mut_ptr() as *mut i16;
+                        let finny_meta = &mut finny.finny_meta;
                         let x_u32 = finny.scratch.x_u32.as_mut_ptr();
                         let x_bytes = x_u32 as *mut i8;
+                        let mask_u64 = finny.scratch.masks.as_mut_ptr();
                         let nnz_ptr = finny.scratch.nnz.as_mut_ptr();
-                        let (lo, hi) = finny.stack.split_at_mut(ply);
-                        let src = &lo[anc_idx];
-                        let dst = &mut hi[0];
 
                         unsafe {
-                            let mut nnz_count = 0usize;
+                            let src_psqt = ply_psqt_ptr(src_base, hl);
+                            let dst_psqt = ply_psqt_ptr(dst_base, hl);
                             let l0_base = self.l0w.as_ptr();
                             for (ord, persp) in [stm, ntm].into_iter().enumerate() {
                                 let base_chunk = ord * (half / 4);
+                                let dst_p = dst_base.add(persp * hl);
+                                let dpq = dst_psqt.add(persp);
                                 if reuse[persp] {
+                                    let src_p = src_base.add(persp * hl);
+                                    let spq = src_psqt.add(persp);
                                     let f0 = f_idx[persp][0];
                                     let f1 = f_idx[persp][1];
                                     if is_quiet {
-                                        nnz_count = neon_copy_sub_add_pairwise_nnz(
-                                            dst.acc[persp].as_mut_ptr(),
-                                            src.acc[persp].as_ptr(),
+                                        neon_copy_sub_add_pairwise_nnz(
+                                            dst_p,
+                                            src_p,
                                             l0_base.add(f0 * hl),
                                             l0_base.add(f1 * hl),
                                             half,
                                             base_chunk,
                                             x_bytes,
-                                            nnz_ptr,
-                                            nnz_count,
+                                            mask_u64,
                                         );
                                         psqt_copy_sub_add(
-                                            &mut dst.psqt[persp],
-                                            &src.psqt[persp],
+                                            &mut *dpq,
+                                            &*spq,
                                             &self.psqt_w[f0 * OUTPUT_BUCKETS..],
                                             &self.psqt_w[f1 * OUTPUT_BUCKETS..],
                                         );
                                     } else {
                                         let f2 = f_idx[persp][2];
-                                        nnz_count = neon_copy_sub2_add_pairwise_nnz(
-                                            dst.acc[persp].as_mut_ptr(),
-                                            src.acc[persp].as_ptr(),
+                                        neon_copy_sub2_add_pairwise_nnz(
+                                            dst_p,
+                                            src_p,
                                             l0_base.add(f0 * hl),
                                             l0_base.add(f1 * hl),
                                             l0_base.add(f2 * hl),
                                             half,
                                             base_chunk,
                                             x_bytes,
-                                            nnz_ptr,
-                                            nnz_count,
+                                            mask_u64,
                                         );
                                         psqt_copy_sub2_add(
-                                            &mut dst.psqt[persp],
-                                            &src.psqt[persp],
+                                            &mut *dpq,
+                                            &*spq,
                                             &self.psqt_w[f0 * OUTPUT_BUCKETS..],
                                             &self.psqt_w[f1 * OUTPUT_BUCKETS..],
                                             &self.psqt_w[f2 * OUTPUT_BUCKETS..],
                                         );
                                     }
                                 } else {
-                                    nnz_count = self.neon_refresh_copy_pairwise_nnz(
+                                    self.neon_refresh_copy_pairwise_nnz(
                                         bb_ref,
                                         king_sq[persp],
                                         persp,
                                         gen,
-                                        entries,
-                                        dst.acc[persp].as_mut_ptr(),
-                                        &mut dst.psqt[persp],
+                                        finny_acc_ptr,
+                                        finny_meta,
+                                        dst_p,
+                                        dpq,
                                         base_chunk,
                                         x_bytes,
-                                        nnz_ptr,
-                                        nnz_count,
+                                        mask_u64,
                                     );
                                 }
                             }
-                            dst.king_sq = king_sq;
+                            *ply_king_ptr(dst_base, hl) = king_sq;
                             pos.nnue_dirty[ply].v5_valid = tok;
-                            let pd = (dst.psqt[stm][bkt].wrapping_sub(dst.psqt[ntm][bkt]) as f32) * INV_PSQT_Q;
-                            return self.evaluate_from_nnz_neon(x_u32, nnz_ptr, nnz_count, pd, bkt);
+                            let pd = ((*dst_psqt.add(stm))[bkt].wrapping_sub((*dst_psqt.add(ntm))[bkt]) as f32) * INV_PSQT_Q;
+                            return self.evaluate_from_nnz_neon(x_u32, mask_u64, nnz_ptr, pd, bkt);
                         }
                     }
 
@@ -1965,68 +2202,82 @@ impl V5Net {
                     let mut refreshed_slot = [usize::MAX; 2];
                     for persp in 0..2 {
                         if !reuse[persp] {
-                            refreshed_slot[persp] = self.refresh_persp(pos, persp, gen, &mut finny.entries);
+                            refreshed_slot[persp] = self.refresh_persp(
+                                pos,
+                                persp,
+                                gen,
+                                stride,
+                                &mut finny.finny_acc,
+                                &mut finny.finny_meta,
+                            );
                         }
                     }
-                    let (lo, hi) = finny.stack.split_at_mut(ply);
-                    let src = &lo[anc_idx];
-                    let dst = &mut hi[0];
-                    for persp in 0..2 {
-                        if reuse[persp] {
-                            let f0 = f_idx[persp][0];
-                            let f1 = f_idx[persp][1];
-                            if is_quiet {
-                                acc_copy_sub_add(
-                                    &mut dst.acc[persp],
-                                    &src.acc[persp],
-                                    &self.l0w[f0 * hl..],
-                                    &self.l0w[f1 * hl..],
-                                    hl,
-                                );
-                                if has_psqt {
-                                    psqt_copy_sub_add(
-                                        &mut dst.psqt[persp],
-                                        &src.psqt[persp],
-                                        &self.psqt_w[f0 * OUTPUT_BUCKETS..],
-                                        &self.psqt_w[f1 * OUTPUT_BUCKETS..],
+                    unsafe {
+                        let src_psqt = ply_psqt_ptr(src_base, stride);
+                        let dst_psqt = ply_psqt_ptr(dst_base, stride);
+                        let finny_acc_ptr = finny.finny_acc.as_ptr() as *const i16;
+                        for persp in 0..2 {
+                            let dst_slice = std::slice::from_raw_parts_mut(dst_base.add(persp * stride), hl);
+                            if reuse[persp] {
+                                let src_slice = std::slice::from_raw_parts(src_base.add(persp * stride), hl);
+                                let f0 = f_idx[persp][0];
+                                let f1 = f_idx[persp][1];
+                                if is_quiet {
+                                    acc_copy_sub_add(
+                                        dst_slice,
+                                        src_slice,
+                                        &self.l0w[f0 * hl..],
+                                        &self.l0w[f1 * hl..],
+                                        hl,
                                     );
+                                    if has_psqt {
+                                        psqt_copy_sub_add(
+                                            &mut *dst_psqt.add(persp),
+                                            &*src_psqt.add(persp),
+                                            &self.psqt_w[f0 * OUTPUT_BUCKETS..],
+                                            &self.psqt_w[f1 * OUTPUT_BUCKETS..],
+                                        );
+                                    }
+                                } else {
+                                    let f2 = f_idx[persp][2];
+                                    acc_copy_sub2_add(
+                                        dst_slice,
+                                        src_slice,
+                                        &self.l0w[f0 * hl..],
+                                        &self.l0w[f1 * hl..],
+                                        &self.l0w[f2 * hl..],
+                                        hl,
+                                    );
+                                    if has_psqt {
+                                        psqt_copy_sub2_add(
+                                            &mut *dst_psqt.add(persp),
+                                            &*src_psqt.add(persp),
+                                            &self.psqt_w[f0 * OUTPUT_BUCKETS..],
+                                            &self.psqt_w[f1 * OUTPUT_BUCKETS..],
+                                            &self.psqt_w[f2 * OUTPUT_BUCKETS..],
+                                        );
+                                    }
                                 }
                             } else {
-                                let f2 = f_idx[persp][2];
-                                acc_copy_sub2_add(
-                                    &mut dst.acc[persp],
-                                    &src.acc[persp],
-                                    &self.l0w[f0 * hl..],
-                                    &self.l0w[f1 * hl..],
-                                    &self.l0w[f2 * hl..],
-                                    hl,
-                                );
+                                let slot = refreshed_slot[persp];
+                                let fe_slice = std::slice::from_raw_parts(finny_acc_ptr.add(slot * stride), hl);
+                                dst_slice.copy_from_slice(fe_slice);
                                 if has_psqt {
-                                    psqt_copy_sub2_add(
-                                        &mut dst.psqt[persp],
-                                        &src.psqt[persp],
-                                        &self.psqt_w[f0 * OUTPUT_BUCKETS..],
-                                        &self.psqt_w[f1 * OUTPUT_BUCKETS..],
-                                        &self.psqt_w[f2 * OUTPUT_BUCKETS..],
-                                    );
+                                    *dst_psqt.add(persp) = finny.finny_meta[slot].psqt;
                                 }
                             }
-                        } else {
-                            let fe = &finny.entries[refreshed_slot[persp]];
-                            dst.acc[persp][..hl].copy_from_slice(&fe.acc[..hl]);
-                            if has_psqt {
-                                dst.psqt[persp] = fe.psqt;
-                            }
                         }
+                        *ply_king_ptr(dst_base, stride) = king_sq;
+                        pos.nnue_dirty[ply].v5_valid = tok;
+                        let pd = if has_psqt {
+                            ((*dst_psqt.add(stm))[bkt].wrapping_sub((*dst_psqt.add(stm ^ 1))[bkt]) as f32) * INV_PSQT_Q
+                        } else {
+                            0.0
+                        };
+                        let us = std::slice::from_raw_parts(dst_base.add(stm * stride), hl);
+                        let th = std::slice::from_raw_parts(dst_base.add((stm ^ 1) * stride), hl);
+                        return self.evaluate_pair(us, th, pd, pieces);
                     }
-                    dst.king_sq = king_sq;
-                    pos.nnue_dirty[ply].v5_valid = tok;
-                    let pd = if has_psqt {
-                        (dst.psqt[stm][bkt].wrapping_sub(dst.psqt[stm ^ 1][bkt]) as f32) * INV_PSQT_Q
-                    } else {
-                        0.0
-                    };
-                    return self.evaluate_pair(&dst.acc[stm][..hl], &dst.acc[stm ^ 1][..hl], pd, pieces);
                 }
             }
         }
@@ -2052,7 +2303,9 @@ impl V5Net {
             }
             if let Some(anc_idx) = found_anc {
                 let king_sq = pos.king_sq;
-                let anc_ksq = finny.stack[anc_idx].king_sq;
+                let src_base = unsafe { stack_base.add(anc_idx * ply_stride) };
+                let dst_base = unsafe { stack_base.add(ply * ply_stride) };
+                let anc_ksq = unsafe { *ply_king_ptr(src_base, stride) };
                 let can_inc_multi = |p: usize| -> bool {
                     let moved = ((anc_idx + 1)..=ply).any(|m| pos.nnue_dirty[m].king_moved[p]);
                     if !moved {
@@ -2115,29 +2368,38 @@ impl V5Net {
                         let half = hl / 2;
                         let ntm = stm ^ 1;
                         let bb_ref = &pos.bb;
-                        let entries = &mut finny.entries;
+                        let finny_acc_ptr = finny.finny_acc.as_mut_ptr() as *mut i16;
+                        let finny_meta = &mut finny.finny_meta;
                         let x_u32 = finny.scratch.x_u32.as_mut_ptr();
                         let x_bytes = x_u32 as *mut i8;
+                        let mask_u64 = finny.scratch.masks.as_mut_ptr();
                         let nnz_ptr = finny.scratch.nnz.as_mut_ptr();
-                        let (lo, hi) = finny.stack.split_at_mut(ply);
-                        let src = &lo[anc_idx];
-                        let dst = &mut hi[0];
 
                         unsafe {
-                            let mut nnz_count = 0usize;
+                            let src_psqt = ply_psqt_ptr(src_base, hl);
+                            let dst_psqt = ply_psqt_ptr(dst_base, hl);
                             let l0_base = self.l0w.as_ptr();
                             let psqt_base = self.psqt_w.as_ptr();
                             for (ord, persp) in [stm, ntm].into_iter().enumerate() {
                                 let base_chunk = ord * (half / 4);
+                                let dst_p = dst_base.add(persp * hl);
+                                let dpq = dst_psqt.add(persp);
                                 if reuse[persp] {
+                                    let src_p = src_base.add(persp * hl);
+                                    let spq = src_psqt.add(persp);
                                     let mut rem_ptrs = [std::ptr::null::<i16>(); 12];
                                     let mut add_ptrs = [std::ptr::null::<i16>(); 12];
                                     let ksq = king_sq[persp];
-                                    let mut pq0 = vld1q_s32(src.psqt[persp].as_ptr());
-                                    let mut pq1 = vld1q_s32(src.psqt[persp].as_ptr().add(4));
+                                    let ok = (ksq as usize) ^ (persp * 56);
+                                    let flip = if (ok & 7) > 3 { 7usize } else { 0usize };
+                                    let p_xor = (persp * 56) ^ flip;
+                                    let base_bucket = self.bucket_table[ok] * 768;
+                                    let mut pq0 = vld1q_s32(spq as *const i32);
+                                    let mut pq1 = vld1q_s32((spq as *const i32).add(4));
                                     for r in 0..raw_nr {
                                         let (pc, sq) = raw_rem[r];
-                                        let feat = self.feature(pc, sq, ksq, persp);
+                                        let them = (piece_color(pc).idx() != persp) as usize;
+                                        let feat = base_bucket + them * 384 + piece_type(pc) * 64 + ((sq as usize) ^ p_xor);
                                         *rem_ptrs.get_unchecked_mut(r) = l0_base.add(feat * hl);
                                         let pw = psqt_base.add(feat * OUTPUT_BUCKETS);
                                         pq0 = vsubq_s32(pq0, vld1q_s32(pw));
@@ -2145,203 +2407,214 @@ impl V5Net {
                                     }
                                     for a in 0..raw_na {
                                         let (pc, sq) = raw_add[a];
-                                        let feat = self.feature(pc, sq, ksq, persp);
+                                        let them = (piece_color(pc).idx() != persp) as usize;
+                                        let feat = base_bucket + them * 384 + piece_type(pc) * 64 + ((sq as usize) ^ p_xor);
                                         *add_ptrs.get_unchecked_mut(a) = l0_base.add(feat * hl);
                                         let pw = psqt_base.add(feat * OUTPUT_BUCKETS);
                                         pq0 = vaddq_s32(pq0, vld1q_s32(pw));
                                         pq1 = vaddq_s32(pq1, vld1q_s32(pw.add(4)));
                                     }
-                                    vst1q_s32(dst.psqt[persp].as_mut_ptr(), pq0);
-                                    vst1q_s32(dst.psqt[persp].as_mut_ptr().add(4), pq1);
-                                    nnz_count = if raw_nr == 0 && raw_na == 0 {
+                                    vst1q_s32(dpq as *mut i32, pq0);
+                                    vst1q_s32((dpq as *mut i32).add(4), pq1);
+                                    if raw_nr == 0 && raw_na == 0 {
                                         neon_copy_pairwise_nnz(
-                                            dst.acc[persp].as_mut_ptr(),
-                                            src.acc[persp].as_ptr(),
+                                            dst_p,
+                                            src_p,
                                             half,
                                             base_chunk,
                                             x_bytes,
-                                            nnz_ptr,
-                                            nnz_count,
-                                        )
+                                            mask_u64,
+                                        );
                                     } else if raw_nr == 1 && raw_na == 1 {
                                         prefetch_l0_tiled(rem_ptrs[0]);
                                         prefetch_l0_tiled(add_ptrs[0]);
                                         neon_copy_sub_add_pairwise_nnz(
-                                            dst.acc[persp].as_mut_ptr(),
-                                            src.acc[persp].as_ptr(),
+                                            dst_p,
+                                            src_p,
                                             rem_ptrs[0],
                                             add_ptrs[0],
                                             half,
                                             base_chunk,
                                             x_bytes,
-                                            nnz_ptr,
-                                            nnz_count,
-                                        )
+                                            mask_u64,
+                                        );
                                     } else if raw_nr == 2 && raw_na == 1 {
                                         prefetch_l0_tiled(rem_ptrs[0]);
                                         prefetch_l0_tiled(rem_ptrs[1]);
                                         prefetch_l0_tiled(add_ptrs[0]);
                                         neon_copy_sub2_add_pairwise_nnz(
-                                            dst.acc[persp].as_mut_ptr(),
-                                            src.acc[persp].as_ptr(),
+                                            dst_p,
+                                            src_p,
                                             rem_ptrs[0],
                                             rem_ptrs[1],
                                             add_ptrs[0],
                                             half,
                                             base_chunk,
                                             x_bytes,
-                                            nnz_ptr,
-                                            nnz_count,
-                                        )
+                                            mask_u64,
+                                        );
                                     } else {
-                                        neon_tiled_apply_pairwise_nnz::<false>(
-                                            dst.acc[persp].as_mut_ptr(),
+                                        neon_tiled_apply_pairwise_nnz::<false, true>(
+                                            dst_p,
                                             std::ptr::null_mut(),
-                                            src.acc[persp].as_ptr(),
+                                            src_p,
                                             &rem_ptrs[..raw_nr],
                                             &add_ptrs[..raw_na],
                                             half,
                                             base_chunk,
                                             x_bytes,
-                                            nnz_ptr,
-                                            nnz_count,
-                                        )
-                                    };
+                                            mask_u64,
+                                        );
+                                    }
                                 } else {
-                                    nnz_count = self.neon_refresh_copy_pairwise_nnz(
+                                    self.neon_refresh_copy_pairwise_nnz(
                                         bb_ref,
                                         king_sq[persp],
                                         persp,
                                         gen,
-                                        entries,
-                                        dst.acc[persp].as_mut_ptr(),
-                                        &mut dst.psqt[persp],
+                                        finny_acc_ptr,
+                                        finny_meta,
+                                        dst_p,
+                                        dpq,
                                         base_chunk,
                                         x_bytes,
-                                        nnz_ptr,
-                                        nnz_count,
+                                        mask_u64,
                                     );
                                 }
                             }
-                            dst.king_sq = king_sq;
+                            *ply_king_ptr(dst_base, hl) = king_sq;
                             pos.nnue_dirty[ply].v5_valid = tok;
-                            let pd = (dst.psqt[stm][bkt].wrapping_sub(dst.psqt[ntm][bkt]) as f32) * INV_PSQT_Q;
-                            return self.evaluate_from_nnz_neon(x_u32, nnz_ptr, nnz_count, pd, bkt);
+                            let pd = ((*dst_psqt.add(stm))[bkt].wrapping_sub((*dst_psqt.add(ntm))[bkt]) as f32) * INV_PSQT_Q;
+                            return self.evaluate_from_nnz_neon(x_u32, mask_u64, nnz_ptr, pd, bkt);
                         }
                     }
 
                     let mut refreshed_slot = [usize::MAX; 2];
                     for persp in 0..2 {
                         if !reuse[persp] {
-                            refreshed_slot[persp] = self.refresh_persp(pos, persp, gen, &mut finny.entries);
+                            refreshed_slot[persp] = self.refresh_persp(
+                                pos,
+                                persp,
+                                gen,
+                                stride,
+                                &mut finny.finny_acc,
+                                &mut finny.finny_meta,
+                            );
                         }
                     }
-                    let (lo, hi) = finny.stack.split_at_mut(ply);
-                    let src = &lo[anc_idx];
-                    let dst = &mut hi[0];
-                    for persp in 0..2 {
-                        if reuse[persp] {
-                            let mut rems = [0usize; 12];
-                            let mut adds = [0usize; 12];
-                            let nr = raw_nr;
-                            let na = raw_na;
-                            let ksq = king_sq[persp];
-                            for r in 0..nr {
-                                let (pc, sq) = raw_rem[r];
-                                rems[r] = self.feature(pc, sq, ksq, persp);
-                            }
-                            for a in 0..na {
-                                let (pc, sq) = raw_add[a];
-                                adds[a] = self.feature(pc, sq, ksq, persp);
-                            }
-                            let mut ri = 0usize;
-                            let mut ai = 0usize;
-                            if nr >= 2 && na >= 1 {
-                                acc_copy_sub2_add(
-                                    &mut dst.acc[persp],
-                                    &src.acc[persp],
-                                    &self.l0w[rems[0] * hl..],
-                                    &self.l0w[rems[1] * hl..],
-                                    &self.l0w[adds[0] * hl..],
-                                    hl,
-                                );
-                                ri = 2;
-                                ai = 1;
-                            } else if nr >= 1 && na >= 1 {
-                                acc_copy_sub_add(
-                                    &mut dst.acc[persp],
-                                    &src.acc[persp],
-                                    &self.l0w[rems[0] * hl..],
-                                    &self.l0w[adds[0] * hl..],
-                                    hl,
-                                );
-                                ri = 1;
-                                ai = 1;
-                            } else {
-                                dst.acc[persp][..hl].copy_from_slice(&src.acc[persp][..hl]);
-                            }
-                            while ri + 1 < nr && ai + 1 < na {
-                                acc_sub2_add2_inplace(
-                                    &mut dst.acc[persp],
-                                    &self.l0w[rems[ri] * hl..],
-                                    &self.l0w[rems[ri + 1] * hl..],
-                                    &self.l0w[adds[ai] * hl..],
-                                    &self.l0w[adds[ai + 1] * hl..],
-                                    hl,
-                                );
-                                ri += 2;
-                                ai += 2;
-                            }
-                            while ri < nr && ai < na {
-                                acc_sub_add_inplace(
-                                    &mut dst.acc[persp],
-                                    &self.l0w[rems[ri] * hl..],
-                                    &self.l0w[adds[ai] * hl..],
-                                    hl,
-                                );
-                                ri += 1;
-                                ai += 1;
-                            }
-                            while ri < nr {
-                                acc_sub_inplace(&mut dst.acc[persp], &self.l0w[rems[ri] * hl..], hl);
-                                ri += 1;
-                            }
-                            while ai < na {
-                                acc_add_inplace(&mut dst.acc[persp], &self.l0w[adds[ai] * hl..], hl);
-                                ai += 1;
-                            }
-                            if has_psqt {
-                                let mut pq = src.psqt[persp];
+                    unsafe {
+                        let src_psqt = ply_psqt_ptr(src_base, stride);
+                        let dst_psqt = ply_psqt_ptr(dst_base, stride);
+                        let finny_acc_ptr = finny.finny_acc.as_ptr() as *const i16;
+                        for persp in 0..2 {
+                            let dst_slice = std::slice::from_raw_parts_mut(dst_base.add(persp * stride), hl);
+                            if reuse[persp] {
+                                let src_slice = std::slice::from_raw_parts(src_base.add(persp * stride), hl);
+                                let mut rems = [0usize; 12];
+                                let mut adds = [0usize; 12];
+                                let nr = raw_nr;
+                                let na = raw_na;
+                                let ksq = king_sq[persp];
                                 for r in 0..nr {
-                                    let pw = &self.psqt_w[rems[r] * OUTPUT_BUCKETS..];
-                                    for b in 0..OUTPUT_BUCKETS {
-                                        pq[b] = pq[b].wrapping_sub(pw[b]);
-                                    }
+                                    let (pc, sq) = raw_rem[r];
+                                    rems[r] = self.feature(pc, sq, ksq, persp);
                                 }
                                 for a in 0..na {
-                                    let pw = &self.psqt_w[adds[a] * OUTPUT_BUCKETS..];
-                                    for b in 0..OUTPUT_BUCKETS {
-                                        pq[b] = pq[b].wrapping_add(pw[b]);
-                                    }
+                                    let (pc, sq) = raw_add[a];
+                                    adds[a] = self.feature(pc, sq, ksq, persp);
                                 }
-                                dst.psqt[persp] = pq;
-                            }
-                        } else {
-                            let fe = &finny.entries[refreshed_slot[persp]];
-                            dst.acc[persp][..hl].copy_from_slice(&fe.acc[..hl]);
-                            if has_psqt {
-                                dst.psqt[persp] = fe.psqt;
+                                let mut ri = 0usize;
+                                let mut ai = 0usize;
+                                if nr >= 2 && na >= 1 {
+                                    acc_copy_sub2_add(
+                                        dst_slice,
+                                        src_slice,
+                                        &self.l0w[rems[0] * hl..],
+                                        &self.l0w[rems[1] * hl..],
+                                        &self.l0w[adds[0] * hl..],
+                                        hl,
+                                    );
+                                    ri = 2;
+                                    ai = 1;
+                                } else if nr >= 1 && na >= 1 {
+                                    acc_copy_sub_add(
+                                        dst_slice,
+                                        src_slice,
+                                        &self.l0w[rems[0] * hl..],
+                                        &self.l0w[adds[0] * hl..],
+                                        hl,
+                                    );
+                                    ri = 1;
+                                    ai = 1;
+                                } else {
+                                    dst_slice.copy_from_slice(src_slice);
+                                }
+                                while ri + 1 < nr && ai + 1 < na {
+                                    acc_sub2_add2_inplace(
+                                        dst_slice,
+                                        &self.l0w[rems[ri] * hl..],
+                                        &self.l0w[rems[ri + 1] * hl..],
+                                        &self.l0w[adds[ai] * hl..],
+                                        &self.l0w[adds[ai + 1] * hl..],
+                                        hl,
+                                    );
+                                    ri += 2;
+                                    ai += 2;
+                                }
+                                while ri < nr && ai < na {
+                                    acc_sub_add_inplace(
+                                        dst_slice,
+                                        &self.l0w[rems[ri] * hl..],
+                                        &self.l0w[adds[ai] * hl..],
+                                        hl,
+                                    );
+                                    ri += 1;
+                                    ai += 1;
+                                }
+                                while ri < nr {
+                                    acc_sub_inplace(dst_slice, &self.l0w[rems[ri] * hl..], hl);
+                                    ri += 1;
+                                }
+                                while ai < na {
+                                    acc_add_inplace(dst_slice, &self.l0w[adds[ai] * hl..], hl);
+                                    ai += 1;
+                                }
+                                if has_psqt {
+                                    let mut pq = *src_psqt.add(persp);
+                                    for r in 0..nr {
+                                        let pw = &self.psqt_w[rems[r] * OUTPUT_BUCKETS..];
+                                        for b in 0..OUTPUT_BUCKETS {
+                                            pq[b] = pq[b].wrapping_sub(pw[b]);
+                                        }
+                                    }
+                                    for a in 0..na {
+                                        let pw = &self.psqt_w[adds[a] * OUTPUT_BUCKETS..];
+                                        for b in 0..OUTPUT_BUCKETS {
+                                            pq[b] = pq[b].wrapping_add(pw[b]);
+                                        }
+                                    }
+                                    *dst_psqt.add(persp) = pq;
+                                }
+                            } else {
+                                let slot = refreshed_slot[persp];
+                                let fe_slice = std::slice::from_raw_parts(finny_acc_ptr.add(slot * stride), hl);
+                                dst_slice.copy_from_slice(fe_slice);
+                                if has_psqt {
+                                    *dst_psqt.add(persp) = finny.finny_meta[slot].psqt;
+                                }
                             }
                         }
+                        *ply_king_ptr(dst_base, stride) = king_sq;
+                        pos.nnue_dirty[ply].v5_valid = tok;
+                        let pd = if has_psqt {
+                            ((*dst_psqt.add(stm))[bkt].wrapping_sub((*dst_psqt.add(stm ^ 1))[bkt]) as f32) * INV_PSQT_Q
+                        } else {
+                            0.0
+                        };
+                        let us = std::slice::from_raw_parts(dst_base.add(stm * stride), hl);
+                        let th = std::slice::from_raw_parts(dst_base.add((stm ^ 1) * stride), hl);
+                        return self.evaluate_pair(us, th, pd, pieces);
                     }
-                    dst.king_sq = king_sq;
-                    pos.nnue_dirty[ply].v5_valid = tok;
-                    let pd = if has_psqt {
-                        (dst.psqt[stm][bkt].wrapping_sub(dst.psqt[stm ^ 1][bkt]) as f32) * INV_PSQT_Q
-                    } else {
-                        0.0
-                    };
-                    return self.evaluate_pair(&dst.acc[stm][..hl], &dst.acc[stm ^ 1][..hl], pd, pieces);
                 }
             }
         }
@@ -2353,77 +2626,106 @@ impl V5Net {
             let ntm = stm ^ 1;
             let king_sq = pos.king_sq;
             let bb_ref = &pos.bb;
-            let entries = &mut finny.entries;
+            let finny_acc_ptr = finny.finny_acc.as_mut_ptr() as *mut i16;
+            let finny_meta = &mut finny.finny_meta;
             let x_u32 = finny.scratch.x_u32.as_mut_ptr();
             let x_bytes = x_u32 as *mut i8;
+            let mask_u64 = finny.scratch.masks.as_mut_ptr();
             let nnz_ptr = finny.scratch.nnz.as_mut_ptr();
-            let cur = &mut finny.stack[ply];
             unsafe {
-                let mut nnz_count = self.neon_refresh_copy_pairwise_nnz(
+                let cur_p = stack_base.add(ply * ply_stride);
+                let cur_psqt = ply_psqt_ptr(cur_p, hl);
+                self.neon_refresh_copy_pairwise_nnz(
                     bb_ref,
                     king_sq[stm],
                     stm,
                     gen,
-                    entries,
-                    cur.acc[stm].as_mut_ptr(),
-                    &mut cur.psqt[stm],
+                    finny_acc_ptr,
+                    finny_meta,
+                    cur_p.add(stm * hl),
+                    cur_psqt.add(stm),
                     0,
                     x_bytes,
-                    nnz_ptr,
-                    0,
+                    mask_u64,
                 );
-                nnz_count = self.neon_refresh_copy_pairwise_nnz(
+                self.neon_refresh_copy_pairwise_nnz(
                     bb_ref,
                     king_sq[ntm],
                     ntm,
                     gen,
-                    entries,
-                    cur.acc[ntm].as_mut_ptr(),
-                    &mut cur.psqt[ntm],
+                    finny_acc_ptr,
+                    finny_meta,
+                    cur_p.add(ntm * hl),
+                    cur_psqt.add(ntm),
                     half / 4,
                     x_bytes,
-                    nnz_ptr,
-                    nnz_count,
+                    mask_u64,
                 );
-                cur.king_sq = king_sq;
+                *ply_king_ptr(cur_p, hl) = king_sq;
                 pos.nnue_dirty[ply].v5_valid = tok;
-                let pd = (cur.psqt[stm][bkt].wrapping_sub(cur.psqt[ntm][bkt]) as f32) * INV_PSQT_Q;
-                return self.evaluate_from_nnz_neon(x_u32, nnz_ptr, nnz_count, pd, bkt);
+                let pd = ((*cur_psqt.add(stm))[bkt].wrapping_sub((*cur_psqt.add(ntm))[bkt]) as f32) * INV_PSQT_Q;
+                return self.evaluate_from_nnz_neon(x_u32, mask_u64, nnz_ptr, pd, bkt);
             }
         }
-        let slot_stm = self.refresh_persp(pos, stm, gen, &mut finny.entries);
-        let slot_ntm = self.refresh_persp(pos, stm ^ 1, gen, &mut finny.entries);
-        let cur = &mut finny.stack[ply];
-        cur.acc[stm][..hl].copy_from_slice(&finny.entries[slot_stm].acc[..hl]);
-        cur.acc[stm ^ 1][..hl].copy_from_slice(&finny.entries[slot_ntm].acc[..hl]);
-        if has_psqt {
-            cur.psqt[stm] = finny.entries[slot_stm].psqt;
-            cur.psqt[stm ^ 1] = finny.entries[slot_ntm].psqt;
+        let slot_stm = self.refresh_persp(pos, stm, gen, stride, &mut finny.finny_acc, &mut finny.finny_meta);
+        let slot_ntm = self.refresh_persp(pos, stm ^ 1, gen, stride, &mut finny.finny_acc, &mut finny.finny_meta);
+        unsafe {
+            let cur_p = stack_base.add(ply * ply_stride);
+            let cur_psqt = ply_psqt_ptr(cur_p, stride);
+            let finny_acc_ptr = finny.finny_acc.as_ptr() as *const i16;
+            let us_dst = std::slice::from_raw_parts_mut(cur_p.add(stm * stride), hl);
+            let th_dst = std::slice::from_raw_parts_mut(cur_p.add((stm ^ 1) * stride), hl);
+            us_dst.copy_from_slice(std::slice::from_raw_parts(finny_acc_ptr.add(slot_stm * stride), hl));
+            th_dst.copy_from_slice(std::slice::from_raw_parts(finny_acc_ptr.add(slot_ntm * stride), hl));
+            if has_psqt {
+                *cur_psqt.add(stm) = finny.finny_meta[slot_stm].psqt;
+                *cur_psqt.add(stm ^ 1) = finny.finny_meta[slot_ntm].psqt;
+            }
+            *ply_king_ptr(cur_p, stride) = pos.king_sq;
+            pos.nnue_dirty[ply].v5_valid = tok;
+            let pd = if has_psqt {
+                ((*cur_psqt.add(stm))[bkt].wrapping_sub((*cur_psqt.add(stm ^ 1))[bkt]) as f32) * INV_PSQT_Q
+            } else {
+                0.0
+            };
+            self.evaluate_pair(us_dst, th_dst, pd, pieces)
         }
-        cur.king_sq = pos.king_sq;
-        pos.nnue_dirty[ply].v5_valid = tok;
-        let pd = if has_psqt {
-            (cur.psqt[stm][bkt].wrapping_sub(cur.psqt[stm ^ 1][bkt]) as f32) * INV_PSQT_Q
-        } else {
-            0.0
-        };
-        self.evaluate_pair(&cur.acc[stm][..hl], &cur.acc[stm ^ 1][..hl], pd, pieces)
     }
 
     /// Single shared NEON L1->L2->L3 kernel (not force-inlined into 4 callers, cutting
     /// `evaluate_with_finny` code size by ~50% for L1I locality).
+    /// Dispatch to monomorphized NEON L1->L2->L3 kernel (zero runtime head-shape branches).
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    #[inline(never)]
+    #[inline(always)]
     unsafe fn evaluate_from_nnz_neon(
         &self,
         x_u32: *const u32,
-        nnz_ptr: *const u16,
-        nnz_count: usize,
+        masks: *const u64,
+        nnz_ptr: *mut u16,
+        psqt_diff: f32,
+        bkt: usize,
+    ) -> i32 {
+        match (self.sym_l1_sq, self.dual_l2, self.has_l1_skip) {
+            (true, false, false) => self.evaluate_from_nnz_spec::<true, false, false>(x_u32, masks, nnz_ptr, psqt_diff, bkt),
+            (true, true, true) => self.evaluate_from_nnz_spec::<true, true, true>(x_u32, masks, nnz_ptr, psqt_diff, bkt),
+            (false, false, false) => self.evaluate_from_nnz_spec::<false, false, false>(x_u32, masks, nnz_ptr, psqt_diff, bkt),
+            _ => self.evaluate_from_nnz_spec::<true, true, false>(x_u32, masks, nnz_ptr, psqt_diff, bkt),
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    #[inline(never)]
+    unsafe fn evaluate_from_nnz_spec<const SYM_L1_SQ: bool, const DUAL_L2: bool, const HAS_L1_SKIP: bool>(
+        &self,
+        x_u32: *const u32,
+        masks: *const u64,
+        nnz_ptr: *mut u16,
         psqt_diff: f32,
         bkt: usize,
     ) -> i32 {
         use std::arch::aarch64::*;
         let chunks = self.hl / 4;
+        let n_words = (chunks + 63) / 64;
         let w1_base = self.fc1_w_col.as_ptr().add(bkt * chunks * 64);
 
         let mut a0 = vdupq_n_s32(0);
@@ -2436,6 +2738,23 @@ impl V5Net {
         let mut b3 = vdupq_n_s32(0);
 
         let z64 = vdup_n_s32(0);
+        // Branchlessly expand u64 bitmasks into flat u16 chunk indices via NNZ_TABLE + POPCNT8
+        // (keeps L0 streaming loops free of NNZ_TABLE loads & loop-carried nnz_count stalls,
+        // while avoiding per-bit branch mispredictions on sparse nets like v7-1536).
+        let mut base_v = vdupq_n_u16(0);
+        let step_v = vdupq_n_u16(8);
+        let mut nnz_count = 0usize;
+        for wi in 0..n_words {
+            let mut m = *masks.add(wi);
+            for _ in 0..8 {
+                let b = (m & 0xFF) as usize;
+                m >>= 8;
+                let idx_v = vaddq_u16(vld1q_u16(NNZ_TABLE.get_unchecked(b).as_ptr()), base_v);
+                vst1q_u16(nnz_ptr.add(nnz_count), idx_v);
+                nnz_count += *POPCNT8.get_unchecked(b) as usize;
+                base_v = vaddq_u16(base_v, step_v);
+            }
+        }
         let mut k = 0usize;
         while k + 1 < nnz_count {
             let c0 = *nnz_ptr.add(k) as usize;
@@ -2479,7 +2798,7 @@ impl V5Net {
         let raw_2 = vfmaq_f32(vld1q_f32(b1.add(8)), vcvtq_f32_s32(a2), vld1q_f32(s1.add(8)));
         let raw_3 = vfmaq_f32(vld1q_f32(b1.add(12)), vcvtq_f32_s32(a3), vld1q_f32(s1.add(12)));
 
-        let l1_skip_val = if self.has_l1_skip {
+        let l1_skip_val = if HAS_L1_SKIP {
             let sk = self.fc1_skip.as_ptr().add(bkt * 16);
             let s0 = vfmaq_f32(vmulq_f32(raw_0, vld1q_f32(sk)), raw_2, vld1q_f32(sk.add(8)));
             let s1 = vfmaq_f32(vmulq_f32(raw_1, vld1q_f32(sk.add(4))), raw_3, vld1q_f32(sk.add(12)));
@@ -2493,7 +2812,7 @@ impl V5Net {
         let h1_2 = vminq_f32(vmaxq_f32(raw_2, zero), one);
         let h1_3 = vminq_f32(vmaxq_f32(raw_3, zero), one);
 
-        let (sq_0, sq_1, sq_2, sq_3) = if self.sym_l1_sq {
+        let (sq_0, sq_1, sq_2, sq_3) = if SYM_L1_SQ {
             (
                 vminq_f32(vmulq_f32(raw_0, raw_0), one),
                 vminq_f32(vmulq_f32(raw_1, raw_1), one),
@@ -2578,7 +2897,7 @@ impl V5Net {
                 let o1 = vminq_f32(vmaxq_f32(r1, zero), one);
                 let o2 = vminq_f32(vmaxq_f32(r2, zero), one);
                 let o3 = vminq_f32(vmaxq_f32(r3, zero), one);
-                if self.dual_l2 {
+                if DUAL_L2 {
                     let w3_c = self.fc3_w.as_ptr().add(bkt * 64 + $off);
                     let w3_s = w3_c.add(32);
                     let q0 = vminq_f32(vmulq_f32(r0, r0), one);
@@ -2620,16 +2939,20 @@ impl V5Net {
                 #[repr(C, align(64))]
                 struct AlignedU32([u32; MAX_V5_HL / 4]);
                 #[repr(C, align(64))]
-                struct AlignedU16([u16; MAX_V5_HL / 4 + 8]);
+                struct AlignedMasks([u64; MAX_V5_HL / 256]);
+                #[repr(C, align(64))]
+                struct AlignedNnz([u16; MAX_V5_HL / 4 + 8]);
 
                 let mut x_buf = std::mem::MaybeUninit::<AlignedU32>::uninit();
-                let mut nnz_buf = std::mem::MaybeUninit::<AlignedU16>::uninit();
+                let mut mask_buf = std::mem::MaybeUninit::<AlignedMasks>::uninit();
+                let mut nnz_buf = std::mem::MaybeUninit::<AlignedNnz>::uninit();
                 let x_u32 = x_buf.as_mut_ptr() as *mut u32;
                 let x_bytes = x_u32 as *mut i8;
+                let mask_u64 = mask_buf.as_mut_ptr() as *mut u64;
                 let nnz_ptr = nnz_buf.as_mut_ptr() as *mut u16;
-                let mut nnz_count = neon_pairwise_nnz_slice(us.as_ptr(), half, 0, x_bytes, nnz_ptr, 0);
-                nnz_count = neon_pairwise_nnz_slice(th.as_ptr(), half, half / 4, x_bytes, nnz_ptr, nnz_count);
-                return self.evaluate_from_nnz_neon(x_u32, nnz_ptr, nnz_count, psqt_diff, bkt);
+                neon_pairwise_nnz_slice(us.as_ptr(), half, 0, x_bytes, mask_u64);
+                neon_pairwise_nnz_slice(th.as_ptr(), half, half / 4, x_bytes, mask_u64);
+                return self.evaluate_from_nnz_neon(x_u32, mask_u64, nnz_ptr, psqt_diff, bkt);
             }
         }
 
