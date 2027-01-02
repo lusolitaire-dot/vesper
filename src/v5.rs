@@ -312,7 +312,7 @@ unsafe fn prefetch_l0_tiled(row: *const i16) {
         _mm_prefetch(p0, _MM_HINT_T0);
         _mm_prefetch(p0.add(64), _MM_HINT_T0);
         _mm_prefetch(p0.add(128), _MM_HINT_T0);
-        _mm_prefetch(p0.add(X86_512), _MM_HINT_T0);
+        _mm_prefetch(p0.add(192), _MM_HINT_T0);
     }
     let _ = row;
 }
