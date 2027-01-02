@@ -710,20 +710,27 @@ impl Position {
     /// candidates.
     #[inline]
     pub fn blockers_for_king(&self, c: Color) -> Bitboard {
-        let ksq = self.king_sq[c.idx()];
+        let ksq = self.king_sq[c.idx()] as usize;
+        debug_assert!(ksq < 64);
         let them = c.flip();
         let t = tables();
         let diag = self.bb[piece_index(them, BISHOP) as usize]
             | self.bb[piece_index(them, QUEEN) as usize];
         let line = self.bb[piece_index(them, ROOK) as usize]
             | self.bb[piece_index(them, QUEEN) as usize];
-        let mut snipers =
-            (t.bishop_rays[ksq as usize] & diag) | (t.rook_rays[ksq as usize] & line);
+        let (br, rr, btw_row) = unsafe {
+            (
+                *t.bishop_rays.get_unchecked(ksq),
+                *t.rook_rays.get_unchecked(ksq),
+                t.between.get_unchecked(ksq),
+            )
+        };
+        let mut snipers = (br & diag) | (rr & line);
         let occ = self.occ[2];
         let mut blockers = 0u64;
         while snipers != 0 {
-            let s = pop_lsb(&mut snipers);
-            let b = t.between[ksq as usize][s as usize] & occ;
+            let s = pop_lsb(&mut snipers) as usize;
+            let b = unsafe { *btw_row.get_unchecked(s) } & occ;
             if b != 0 && (b & (b - 1)) == 0 {
                 blockers |= b;
             }
@@ -731,53 +738,50 @@ impl Position {
         blockers
     }
 
-    /// Fast O(1) legality check for a pseudo-legal move `m` before `make_move`,
-    /// using precomputed `pinned = self.blockers_for_king(self.stm) & self.occ[self.stm.idx()]`.
-    #[inline]
-    pub fn is_legal_fast(&self, m: Move, pinned: Bitboard, in_check: bool) -> bool {
+    #[cold]
+    fn is_legal_ep(&self, from: u8, to: u8, in_check: bool) -> bool {
         let us = self.stm;
         let them = us.flip();
         let ksq = self.king_sq[us.idx()];
-        let from = m.from();
-        let to = m.to();
-
-        if m.is_ep() {
-            let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
-            let occ = (self.occ[2] ^ bb(from) ^ bb(cap_sq)) | bb(to);
-            let mag = self.magics;
-            let diag = self.bb[piece_index(them, BISHOP) as usize]
-                | self.bb[piece_index(them, QUEEN) as usize];
-            let line = self.bb[piece_index(them, ROOK) as usize]
-                | self.bb[piece_index(them, QUEEN) as usize];
-            if (diag != 0 && (mag.bishop_attacks(ksq, occ) & diag) != 0)
-                || (line != 0 && (mag.rook_attacks(ksq, occ) & line) != 0)
-            {
-                return false;
-            }
-            if !in_check {
-                return true;
-            }
-            let t = tables();
-            let pawns = self.bb[piece_index(them, PAWN) as usize] ^ bb(cap_sq);
-            if (t.pawn[us.idx()][ksq as usize] & pawns) != 0 {
-                return false;
-            }
-            return (t.knight[ksq as usize] & self.bb[piece_index(them, KNIGHT) as usize]) == 0;
+        debug_assert!(ksq < 64);
+        let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
+        let occ = (self.occ[2] ^ bb(from) ^ bb(cap_sq)) | bb(to);
+        let mag = self.magics;
+        let diag = self.bb[piece_index(them, BISHOP) as usize]
+            | self.bb[piece_index(them, QUEEN) as usize];
+        let line = self.bb[piece_index(them, ROOK) as usize]
+            | self.bb[piece_index(them, QUEEN) as usize];
+        if (diag != 0 && (mag.bishop_attacks(ksq, occ) & diag) != 0)
+            || (line != 0 && (mag.rook_attacks(ksq, occ) & line) != 0)
+        {
+            return false;
         }
-
-        if m.is_castle() {
+        if !in_check {
             return true;
         }
+        let t = tables();
+        let pawns = self.bb[piece_index(them, PAWN) as usize] ^ bb(cap_sq);
+        if (unsafe { *t.pawn[us.idx()].get_unchecked(ksq as usize) } & pawns) != 0 {
+            return false;
+        }
+        (unsafe { *t.knight.get_unchecked(ksq as usize) }
+            & self.bb[piece_index(them, KNIGHT) as usize])
+            == 0
+    }
 
+    #[inline(never)]
+    fn is_legal_slow(&self, pinned: Bitboard, in_check: bool, from: u8, to: u8, flag: u16, ksq: u8) -> bool {
+        if flag == FLAG_EP {
+            return self.is_legal_ep(from, to, in_check);
+        }
+        if flag == FLAG_CASTLE {
+            return true;
+        }
+        let them = self.stm.flip();
         if from == ksq {
             return !self.is_attacked_occ(to, them, self.occ[2] ^ bb(ksq));
         }
-
-        if !in_check {
-            return (pinned & bb(from)) == 0
-                || (tables().line[ksq as usize][from as usize] & bb(to)) != 0;
-        }
-
+        // Must be `in_check` here.
         if (pinned & bb(from)) != 0 {
             return false;
         }
@@ -785,26 +789,60 @@ impl Position {
         if (checkers & (checkers - 1)) != 0 {
             return false;
         }
-        let ck = checkers.trailing_zeros() as u8;
-        ((tables().between[ksq as usize][ck as usize] | bb(ck)) & bb(to)) != 0
+        let ck = checkers.trailing_zeros() as usize;
+        debug_assert!(ksq < 64 && ck < 64);
+        unsafe {
+            ((*tables().between.get_unchecked(ksq as usize).get_unchecked(ck) | bb(ck as u8))
+                & bb(to))
+                != 0
+        }
+    }
+
+    /// Fast O(1) legality check for a pseudo-legal move `m` before `make_move`,
+    /// using precomputed `pinned = self.blockers_for_king(self.stm) & self.occ[self.stm.idx()]`.
+    #[inline(always)]
+    pub fn is_legal_fast(&self, m: Move, pinned: Bitboard, in_check: bool) -> bool {
+        let from = m.from();
+        let to = m.to();
+        let flag = m.flag();
+        let ksq = self.king_sq[self.stm.idx()];
+        debug_assert!(ksq < 64);
+
+        if !in_check && from != ksq && flag < FLAG_EP {
+            return (pinned & bb(from)) == 0
+                || unsafe {
+                    (*tables()
+                        .line
+                        .get_unchecked(ksq as usize)
+                        .get_unchecked(from as usize)
+                        & bb(to))
+                        != 0
+                };
+        }
+        self.is_legal_slow(pinned, in_check, from, to, flag, ksq)
     }
 
     /// Fast check detection using precomputed `check_sq = self.check_squares()`
     /// and `dc = self.blockers_for_king(self.stm.flip()) & self.occ[self.stm.idx()]`.
-    #[inline]
+    #[inline(always)]
     pub fn gives_check_fast(&self, m: Move, check_sq: &[Bitboard; 6], dc: Bitboard) -> bool {
-        if m.is_promo() || m.is_ep() || m.is_castle() {
+        if m.flag() != FLAG_NORMAL {
             return self.gives_check(m);
         }
         let from = m.from();
         let to = m.to();
-        let pt = piece_type(self.board[from as usize]);
-        if (check_sq[pt] & bb(to)) != 0 {
+        let pc = self.board[from as usize];
+        debug_assert!(pc < EMPTY);
+        let pt = piece_type(pc);
+        if (unsafe { *check_sq.get_unchecked(pt) } & bb(to)) != 0 {
             return true;
         }
         if (dc & bb(from)) != 0 {
-            let ek = self.king_sq[self.stm.flip().idx()];
-            return (tables().line[ek as usize][from as usize] & bb(to)) == 0;
+            let ek = self.king_sq[self.stm.flip().idx()] as usize;
+            debug_assert!(ek < 64);
+            return unsafe {
+                (*tables().line.get_unchecked(ek).get_unchecked(from as usize) & bb(to)) == 0
+            };
         }
         false
     }
@@ -968,136 +1006,237 @@ impl Position {
     /// Static Exchange Evaluation: returns true if the exchange on `m.to()` has
     /// net material gain >= `threshold` (in centipawns).
     pub fn see_ge(&self, m: Move, threshold: i32) -> bool {
-        const SEE_VAL: [i32; 6] = [100, 320, 330, 500, 900, 20_000];
+        const PIECE_VAL: [i32; 16] = [
+            100, 320, 330, 500, 900, 20_000, 100, 320, 330, 500, 900, 20_000, 0, 0, 0, 0,
+        ];
 
-        let from = m.from();
-        let to = m.to();
+        let from = m.from() as usize;
+        let to = m.to() as usize;
+        let flag = m.flag();
 
-        let victim_val = if m.is_ep() {
-            SEE_VAL[PAWN]
+        let (victim_val, is_ep) = if flag == FLAG_EP {
+            (100, true)
         } else {
-            let pc = self.board[to as usize];
-            if pc == EMPTY {
-                0
-            } else {
-                SEE_VAL[piece_type(pc)]
-            }
+            (PIECE_VAL[(self.board[to] & 15) as usize], false)
         };
 
         let mut swap = victim_val - threshold;
-        if m.is_promo() {
-            swap += SEE_VAL[m.promo_pt()] - SEE_VAL[PAWN];
-        }
-        if swap < 0 {
-            return false;
-        }
-
-        let next_victim = if m.is_promo() {
-            m.promo_pt()
+        let next_val = if flag == FLAG_PROMO {
+            let pval = PIECE_VAL[m.promo_pt()];
+            swap += pval - 100;
+            if swap < 0 {
+                return false;
+            }
+            pval
         } else {
-            piece_type(self.board[from as usize])
+            if swap < 0 {
+                return false;
+            }
+            PIECE_VAL[(self.board[from] & 15) as usize]
         };
-        swap = SEE_VAL[next_victim] - swap;
+        swap = next_val - swap;
         if swap <= 0 {
             return true;
         }
 
-        let mut occ = (self.occ[2] ^ bb(from)) & !bb(to);
-        if m.is_ep() {
-            occ ^= bb(to ^ 8);
+        let mut occ = (self.occ[2] ^ bb(from as u8)) & !bb(to as u8);
+        if is_ep {
+            occ ^= bb((to ^ 8) as u8);
         }
 
-        let wp = self.bb[piece_index(Color::White, PAWN) as usize];
-        let bp = self.bb[piece_index(Color::Black, PAWN) as usize];
-        let knights = self.bb[piece_index(Color::White, KNIGHT) as usize]
-            | self.bb[piece_index(Color::Black, KNIGHT) as usize];
-        let kings = self.bb[piece_index(Color::White, KING) as usize]
-            | self.bb[piece_index(Color::Black, KING) as usize];
-        let queens = self.bb[piece_index(Color::White, QUEEN) as usize]
-            | self.bb[piece_index(Color::Black, QUEEN) as usize];
-        let bq = self.bb[piece_index(Color::White, BISHOP) as usize]
-            | self.bb[piece_index(Color::Black, BISHOP) as usize]
-            | queens;
-        let rq = self.bb[piece_index(Color::White, ROOK) as usize]
-            | self.bb[piece_index(Color::Black, ROOK) as usize]
-            | queens;
-
+        let us = self.stm;
+        let opp = us.flip();
+        let opp_base = opp.idx() * 6;
         let t = tables();
-        let mag = self.magics;
-        let to_i = to as usize;
-        let bq_rays = bq & t.bishop_rays[to_i] & occ;
-        let rq_rays = rq & t.rook_rays[to_i] & occ;
-        let mut attackers = ((t.pawn[Color::Black.idx()][to_i] & wp)
-            | (t.pawn[Color::White.idx()][to_i] & bp)
-            | (t.knight[to_i] & knights)
-            | (t.king[to_i] & kings)
-            | (if bq_rays != 0 { mag.bishop_attacks(to, occ) & bq_rays } else { 0 })
-            | (if rq_rays != 0 { mag.rook_attacks(to, occ) & rq_rays } else { 0 }))
-            & occ;
 
-        let mut stm = self.stm;
+        // Lazy early exits: check opponent attackers cheapest-first before
+        // touching any of `us`'s bitboards or computing unnecessary magic lookups.
+        let opp_pawns = t.pawn[us.idx()][to] & self.bb[opp_base + PAWN] & occ;
+        if opp_pawns != 0 && swap > 100 {
+            return false;
+        }
+        let opp_knights = t.knight[to] & self.bb[opp_base + KNIGHT] & occ;
+        if opp_pawns == 0 && opp_knights != 0 && swap > 320 {
+            return false;
+        }
+
+        let mag = self.magics;
+        let opp_b = self.bb[opp_base + BISHOP] & occ;
+        let opp_r = self.bb[opp_base + ROOK] & occ;
+        let opp_q = self.bb[opp_base + QUEEN] & occ;
+        let opp_bq_rays = (opp_b | opp_q) & t.bishop_rays[to];
+        let opp_rq_rays = (opp_r | opp_q) & t.rook_rays[to];
+
+        let mut b_computed = false;
+        let mut b_att = 0u64;
+        let mut opp_diag_att = 0u64;
+        if opp_bq_rays != 0 {
+            b_att = mag.bishop_attacks(to as u8, occ);
+            b_computed = true;
+            opp_diag_att = b_att & opp_bq_rays;
+            if opp_pawns == 0 && opp_knights == 0 && (opp_diag_att & opp_b) != 0 && swap > 330 {
+                return false;
+            }
+        }
+        let mut r_computed = false;
+        let mut r_att = 0u64;
+        let mut opp_line_att = 0u64;
+        if opp_rq_rays != 0 {
+            r_att = mag.rook_attacks(to as u8, occ);
+            r_computed = true;
+            opp_line_att = r_att & opp_rq_rays;
+            if opp_pawns == 0
+                && opp_knights == 0
+                && (opp_diag_att & opp_b) == 0
+                && (opp_line_att & opp_r) != 0
+                && swap > 500
+            {
+                return false;
+            }
+        }
+        let opp_king_att = t.king[to] & self.bb[opp_base + KING] & occ;
+        let opp_att = opp_pawns | opp_knights | opp_diag_att | opp_line_att | opp_king_att;
+        if opp_att == 0 {
+            return true;
+        }
+        if opp_pawns == 0
+            && opp_knights == 0
+            && (opp_diag_att & opp_b) == 0
+            && (opp_line_att & opp_r) == 0
+            && ((opp_diag_att | opp_line_att) & opp_q) != 0
+            && swap > 900
+        {
+            return false;
+        }
+
+        // Opponent has at least one viable recapture: now add `us`'s attackers,
+        // reusing any bishop/rook magic lookups already computed above.
+        let us_base = us.idx() * 6;
+        let us_q = self.bb[us_base + QUEEN] & occ;
+        let us_bq_rays = ((self.bb[us_base + BISHOP] & occ) | us_q) & t.bishop_rays[to];
+        let us_rq_rays = ((self.bb[us_base + ROOK] & occ) | us_q) & t.rook_rays[to];
+        let bq_rays = opp_bq_rays | us_bq_rays;
+        let rq_rays = opp_rq_rays | us_rq_rays;
+        let us_diag_att = if us_bq_rays != 0 {
+            if !b_computed {
+                b_att = mag.bishop_attacks(to as u8, occ);
+            }
+            b_att & us_bq_rays
+        } else {
+            0
+        };
+        let us_line_att = if us_rq_rays != 0 {
+            if !r_computed {
+                r_att = mag.rook_attacks(to as u8, occ);
+            }
+            r_att & us_rq_rays
+        } else {
+            0
+        };
+        let us_att = ((t.pawn[opp.idx()][to] & self.bb[us_base + PAWN])
+            | (t.knight[to] & self.bb[us_base + KNIGHT])
+            | (t.king[to] & self.bb[us_base + KING]))
+            & occ;
+        let mut attackers = opp_att | us_att | us_diag_att | us_line_att;
+
+        let mut stm = us;
         let mut res = 1i32;
 
         loop {
             stm = stm.flip();
-            attackers &= occ;
-            let stm_att = attackers & self.occ[stm.idx()];
+            let occ_stm = self.occ[stm.idx()];
+            let stm_att = attackers & occ_stm;
             if stm_att == 0 {
                 break;
             }
 
             let base_pc = stm.idx() * 6;
-            let (pt, sq_bb) = {
-                let p = stm_att & self.bb[base_pc + PAWN];
-                if p != 0 {
-                    (PAWN, p & p.wrapping_neg())
-                } else {
-                    let n = stm_att & self.bb[base_pc + KNIGHT];
-                    if n != 0 {
-                        (KNIGHT, n & n.wrapping_neg())
-                    } else {
-                        let b = stm_att & self.bb[base_pc + BISHOP];
-                        if b != 0 {
-                            (BISHOP, b & b.wrapping_neg())
-                        } else {
-                            let r = stm_att & self.bb[base_pc + ROOK];
-                            if r != 0 {
-                                (ROOK, r & r.wrapping_neg())
-                            } else {
-                                let q = stm_att & self.bb[base_pc + QUEEN];
-                                if q != 0 {
-                                    (QUEEN, q & q.wrapping_neg())
-                                } else {
-                                    // Only king left: if opponent still has an attacker,
-                                    // capturing with the king is illegal, so flip back.
-                                    if (attackers & !self.occ[stm.idx()]) != 0 {
-                                        return res != 0;
-                                    }
-                                    return (res ^ 1) != 0;
-                                }
-                            }
-                        }
-                    }
+            let p = stm_att & self.bb[base_pc + PAWN];
+            if p != 0 {
+                res ^= 1;
+                swap = 100 - swap;
+                if swap < res {
+                    break;
                 }
-            };
-
-            res ^= 1;
-            swap = SEE_VAL[pt] - swap;
-            if swap < res {
-                break;
-            }
-
-            occ ^= sq_bb;
-            if pt == PAWN || pt == BISHOP || pt == QUEEN {
-                if (bq_rays & occ) != 0 {
-                    attackers |= mag.bishop_attacks(to, occ) & bq_rays;
+                let sq_bb = p & p.wrapping_neg();
+                occ ^= sq_bb;
+                attackers ^= sq_bb;
+                let rem = bq_rays & occ & !attackers;
+                if rem != 0 {
+                    attackers |= mag.bishop_attacks(to as u8, occ) & rem;
                 }
+                continue;
             }
-            if pt == ROOK || pt == QUEEN {
-                if (rq_rays & occ) != 0 {
-                    attackers |= mag.rook_attacks(to, occ) & rq_rays;
+            let n = stm_att & self.bb[base_pc + KNIGHT];
+            if n != 0 {
+                res ^= 1;
+                swap = 320 - swap;
+                if swap < res {
+                    break;
                 }
+                let sq_bb = n & n.wrapping_neg();
+                occ ^= sq_bb;
+                attackers ^= sq_bb;
+                continue;
             }
+            let b = stm_att & self.bb[base_pc + BISHOP];
+            if b != 0 {
+                res ^= 1;
+                swap = 330 - swap;
+                if swap < res {
+                    break;
+                }
+                let sq_bb = b & b.wrapping_neg();
+                occ ^= sq_bb;
+                attackers ^= sq_bb;
+                let rem = bq_rays & occ & !attackers;
+                if rem != 0 {
+                    attackers |= mag.bishop_attacks(to as u8, occ) & rem;
+                }
+                continue;
+            }
+            let r = stm_att & self.bb[base_pc + ROOK];
+            if r != 0 {
+                res ^= 1;
+                swap = 500 - swap;
+                if swap < res {
+                    break;
+                }
+                let sq_bb = r & r.wrapping_neg();
+                occ ^= sq_bb;
+                attackers ^= sq_bb;
+                let rem = rq_rays & occ & !attackers;
+                if rem != 0 {
+                    attackers |= mag.rook_attacks(to as u8, occ) & rem;
+                }
+                continue;
+            }
+            let q = stm_att & self.bb[base_pc + QUEEN];
+            if q != 0 {
+                res ^= 1;
+                swap = 900 - swap;
+                if swap < res {
+                    break;
+                }
+                let sq_bb = q & q.wrapping_neg();
+                occ ^= sq_bb;
+                attackers ^= sq_bb;
+                let rem_b = bq_rays & occ & !attackers;
+                if rem_b != 0 {
+                    attackers |= mag.bishop_attacks(to as u8, occ) & rem_b;
+                }
+                let rem_r = rq_rays & occ & !attackers;
+                if rem_r != 0 {
+                    attackers |= mag.rook_attacks(to as u8, occ) & rem_r;
+                }
+                continue;
+            }
+            // Only king left: if opponent still has an attacker,
+            // capturing with the king is illegal, so flip back.
+            if (attackers & !occ_stm) != 0 {
+                return res != 0;
+            }
+            return (res ^ 1) != 0;
         }
 
         res != 0
@@ -1148,9 +1287,14 @@ impl Position {
         let (k_to, r_to) = Self::castle_dests(us, kingside);
         let t = tables();
 
-        let path = t.between[k_from as usize][k_to as usize]
-            | t.between[r_from as usize][r_to as usize]
-            | bb(k_to)
+        let path = unsafe {
+            *t.between
+                .get_unchecked(k_from as usize)
+                .get_unchecked(k_to as usize)
+                | *t.between
+                    .get_unchecked(r_from as usize)
+                    .get_unchecked(r_to as usize)
+        } | bb(k_to)
             | bb(r_to);
         let occ_without_kr = self.occ[2] ^ bb(k_from) ^ bb(r_from);
         if (path & occ_without_kr) != 0 {
@@ -1209,7 +1353,8 @@ impl Position {
         k
     }
 
-    pub fn make_move(&mut self, m: Move) {
+    #[cold]
+    fn make_move_special(&mut self, m: Move) {
         let us = self.stm;
         let from = m.from();
         let to = m.to();
@@ -1256,6 +1401,8 @@ impl Position {
         }
         self.ep = None;
 
+        let mut changes = [(EMPTY, 0u8, false); 4];
+        let mut nch = 0usize;
         if flag == FLAG_CASTLE {
             let (rf, rt) = self.castle_rooks_for(us, to);
             let rook = piece_index(us, ROOK);
@@ -1264,60 +1411,6 @@ impl Position {
             self.remove_piece_z(rook, rf, z);
             self.put_piece_z(pc, to, z);
             self.put_piece_z(rook, rt, z);
-        } else {
-            if captured != EMPTY {
-                self.remove_piece_z(captured, cap_sq, z);
-            }
-            if flag == FLAG_PROMO {
-                self.remove_piece_z(pc, from, z);
-                self.put_piece_z(piece_index(us, m.promo_pt()), to, z);
-            } else {
-                self.move_piece_z(pc, from, to, z);
-            }
-        }
-
-        let new_c =
-            self.castling & self.castling_mask[from as usize] & self.castling_mask[to as usize];
-        if new_c != self.castling {
-            self.zobrist ^=
-                z.castling[self.castling as usize] ^ z.castling[new_c as usize];
-            self.castling = new_c;
-        }
-
-        if piece_type(pc) == PAWN && (to ^ from) == 16 {
-            // Only set the ep square when an enemy pawn can actually capture;
-            // otherwise it needlessly splits hashes (and delays repetition).
-            let eps = (from + to) >> 1;
-            let opp_pawns = self.bb[piece_index(us.flip(), PAWN) as usize];
-            if (tables().pawn[us.idx()][eps as usize] & opp_pawns) != 0 {
-                self.ep = Some(eps);
-                self.zobrist ^= z.ep[file_of(eps) as usize];
-            }
-        }
-
-        if piece_type(pc) == PAWN || captured != EMPTY {
-            self.halfmove = 0;
-        } else {
-            self.halfmove += 1;
-        }
-        if us == Color::Black {
-            self.fullmove += 1;
-        }
-        self.stm = us.flip();
-        self.zobrist ^= z.side;
-
-        // Deltas for every piece that moved; the invalidated perspective skips
-        // them (it will be refreshed from scratch when next evaluated).
-        let placed = if flag == FLAG_PROMO {
-            piece_index(us, m.promo_pt())
-        } else {
-            pc
-        };
-        let mut changes = [(EMPTY, 0u8, false); 6];
-        let mut nch = 0;
-        if flag == FLAG_CASTLE {
-            let (rf, rt) = self.castle_rooks_for(us, to);
-            let rook = piece_index(us, ROOK);
             if from != to {
                 changes[nch] = (pc, from, false);
                 nch += 1;
@@ -1332,14 +1425,45 @@ impl Position {
             }
         } else {
             if captured != EMPTY {
+                self.remove_piece_z(captured, cap_sq, z);
                 changes[nch] = (captured, cap_sq, false);
                 nch += 1;
             }
             changes[nch] = (pc, from, false);
             nch += 1;
-            changes[nch] = (placed, to, true);
+            if flag == FLAG_PROMO {
+                let placed = piece_index(us, m.promo_pt());
+                self.remove_piece_z(pc, from, z);
+                self.put_piece_z(placed, to, z);
+                changes[nch] = (placed, to, true);
+            } else {
+                self.move_piece_z(pc, from, to, z);
+                changes[nch] = (pc, to, true);
+            }
             nch += 1;
         }
+
+        if self.castling != 0 {
+            let new_c = self.castling
+                & self.castling_mask[from as usize]
+                & self.castling_mask[to as usize];
+            if new_c != self.castling {
+                self.zobrist ^= z.castling[self.castling as usize] ^ z.castling[new_c as usize];
+                self.castling = new_c;
+            }
+        }
+
+        if piece_type(pc) == PAWN || captured != EMPTY {
+            self.halfmove = 0;
+        } else {
+            self.halfmove += 1;
+        }
+        if us == Color::Black {
+            self.fullmove += 1;
+        }
+        self.stm = us.flip();
+        self.zobrist ^= z.side;
+
         crate::nnue::record_move(
             self,
             &changes[..nch],
@@ -1363,6 +1487,243 @@ impl Position {
                 m.to_uci()
             );
             self.verify_pieces(m.to_uci(), "make");
+        }
+    }
+
+    #[cold]
+    fn make_move_normal_slow(&mut self, m: Move) {
+        self.make_move_normal_impl::<false>(m);
+    }
+
+    pub fn make_move(&mut self, m: Move) {
+        if m.flag() != FLAG_NORMAL {
+            self.make_move_special(m);
+            return;
+        }
+        let len = self.history.len();
+        #[cfg(not(feature = "eval-sf18"))]
+        let fast = len < self.history.capacity()
+            && crate::v5::is_enabled()
+            && len + 1 < self.nnue_dirty.len();
+        #[cfg(feature = "eval-sf18")]
+        let fast = false;
+        if !fast {
+            self.make_move_normal_slow(m);
+            return;
+        }
+        self.make_move_normal_impl::<true>(m);
+    }
+
+    #[inline(always)]
+    fn make_move_normal_impl<const FAST: bool>(&mut self, m: Move) {
+        const MINOR_BITS: u32 = (1 << KNIGHT) | (1 << BISHOP) | (1 << KING);
+        const MAJOR_BITS: u32 = (1 << ROOK) | (1 << QUEEN) | (1 << KING);
+
+        let us = self.stm;
+        let us_idx = us.idx();
+        let opp_idx = us_idx ^ 1;
+        let from = m.from() as usize;
+        let to = m.to() as usize;
+        let pc = self.board[from];
+        debug_assert!(
+            pc < EMPTY,
+            "move {} starts on an empty square; fen={}",
+            m.to_uci(),
+            self.fen()
+        );
+        let captured = self.board[to];
+        debug_assert!(captured <= EMPTY);
+
+        let old_castling = self.castling;
+        let old_ep = self.ep;
+        let old_halfmove = self.halfmove;
+        let mut zk = self.zobrist;
+        let mut pk = self.pawn_key;
+        let mut npk = self.nonpawn_key;
+        let mut mink = self.minor_key;
+        let mut majk = self.major_key;
+
+        let st = State {
+            castling: old_castling,
+            ep: old_ep,
+            halfmove: old_halfmove,
+            zobrist: zk,
+            pawn_key: pk,
+            nonpawn_key: npk,
+            minor_key: mink,
+            major_key: majk,
+            captured,
+        };
+        let ply = if FAST {
+            let old_len = self.history.len();
+            debug_assert!(old_len < self.history.capacity());
+            // SAFETY: `FAST` verified `old_len < self.history.capacity()`.
+            unsafe {
+                self.history.as_mut_ptr().add(old_len).write(st);
+                self.history.set_len(old_len + 1);
+            }
+            old_len + 1
+        } else {
+            self.history.push(st);
+            self.history.len()
+        };
+
+        let z = zobrist();
+        if let Some(e) = old_ep {
+            zk ^= z.ep[file_of(e) as usize];
+            self.ep = None;
+        }
+
+        let from_b = bb(from as u8);
+        let to_b = bb(to as u8);
+        let fb = from_b | to_b;
+        let pc_i = pc as usize;
+        let pt = piece_type(pc);
+
+        // SAFETY: `pc < 12`, `captured < 12` when `!= EMPTY`, and `from/to < 64`.
+        unsafe {
+            if captured != EMPTY {
+                let cap_i = captured as usize;
+                *self.bb.get_unchecked_mut(cap_i) &= !to_b;
+                *self.occ.get_unchecked_mut(opp_idx) &= !to_b;
+                self.occ[2] ^= from_b;
+                zk ^= *z.psq.get_unchecked(cap_i).get_unchecked(to);
+                let cap_pt = piece_type(captured);
+                if cap_pt == PAWN {
+                    pk ^= *z.pawn_psq.get_unchecked(opp_idx).get_unchecked(to);
+                } else {
+                    let dk = *z.nonpawn_psq.get_unchecked(cap_i).get_unchecked(to);
+                    *npk.get_unchecked_mut(opp_idx) ^= dk;
+                    mink ^= dk & (((MINOR_BITS >> cap_pt) & 1) as u64).wrapping_neg();
+                    majk ^= dk & (((MAJOR_BITS >> cap_pt) & 1) as u64).wrapping_neg();
+                }
+            } else {
+                self.occ[2] ^= fb;
+            }
+
+            *self.bb.get_unchecked_mut(pc_i) ^= fb;
+            *self.occ.get_unchecked_mut(us_idx) ^= fb;
+            *self.board.get_unchecked_mut(from) = EMPTY;
+            *self.board.get_unchecked_mut(to) = pc;
+
+            let psq_row = z.psq.get_unchecked(pc_i);
+            zk ^= *psq_row.get_unchecked(from) ^ *psq_row.get_unchecked(to);
+            if pt == PAWN {
+                let prow = z.pawn_psq.get_unchecked(us_idx);
+                pk ^= *prow.get_unchecked(from) ^ *prow.get_unchecked(to);
+            } else {
+                let nrow = z.nonpawn_psq.get_unchecked(pc_i);
+                let dk = *nrow.get_unchecked(from) ^ *nrow.get_unchecked(to);
+                *npk.get_unchecked_mut(us_idx) ^= dk;
+                mink ^= dk & (((MINOR_BITS >> pt) & 1) as u64).wrapping_neg();
+                majk ^= dk & (((MAJOR_BITS >> pt) & 1) as u64).wrapping_neg();
+                if pt == KING {
+                    *self.king_sq.get_unchecked_mut(us_idx) = to as u8;
+                }
+            }
+        }
+
+        if old_castling != 0 {
+            let new_c =
+                old_castling & self.castling_mask[from] & self.castling_mask[to];
+            if new_c != old_castling {
+                debug_assert!(old_castling < 16 && new_c < 16);
+                unsafe {
+                    zk ^= *z.castling.get_unchecked(old_castling as usize)
+                        ^ *z.castling.get_unchecked(new_c as usize);
+                }
+                self.castling = new_c;
+            }
+        }
+
+        if captured == EMPTY {
+            if pt == PAWN {
+                self.halfmove = 0;
+                if (to ^ from) == 16 {
+                    let eps = ((from + to) >> 1) as usize;
+                    debug_assert!(eps < 64);
+                    let opp_pawns = self.bb[piece_index(us.flip(), PAWN) as usize];
+                    if (unsafe { *tables().pawn[us_idx].get_unchecked(eps) } & opp_pawns) != 0 {
+                        self.ep = Some(eps as u8);
+                        zk ^= z.ep[file_of(eps as u8) as usize];
+                    }
+                }
+            } else {
+                self.halfmove = old_halfmove + 1;
+            }
+        } else {
+            self.halfmove = 0;
+        }
+
+        if us == Color::Black {
+            self.fullmove += 1;
+        }
+        self.stm = us.flip();
+        self.zobrist = zk ^ z.side;
+        self.pawn_key = pk;
+        self.nonpawn_key = npk;
+        self.minor_key = mink;
+        self.major_key = majk;
+
+        if FAST {
+            // SAFETY: `FAST` verified `ply < self.nnue_dirty.len()`.
+            let d = unsafe { self.nnue_dirty.get_unchecked_mut(ply) };
+            if captured != EMPTY {
+                d.n = 3;
+                d.changes[0] = (captured, to as u8, false);
+                d.changes[1] = (pc, from as u8, false);
+                d.changes[2] = (pc, to as u8, true);
+            } else {
+                d.n = 2;
+                d.changes[0] = (pc, from as u8, false);
+                d.changes[1] = (pc, to as u8, true);
+            }
+            d.king_moved = [false, false];
+            if pt == KING {
+                d.king_moved[us_idx] = true;
+            }
+            d.v5_valid = 0;
+        } else {
+            self.record_move_fallback(pc, captured, from as u8, to as u8, pt == KING, us_idx);
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(
+                self.zobrist,
+                self.compute_zobrist(),
+                "zobrist desync after make {}",
+                m.to_uci()
+            );
+            self.verify_pieces(m.to_uci(), "make");
+        }
+    }
+
+    #[cold]
+    fn record_move_fallback(
+        &mut self,
+        pc: u8,
+        captured: u8,
+        from: u8,
+        to: u8,
+        king_moved: bool,
+        us_idx: usize,
+    ) {
+        let km = if king_moved { Some(us_idx) } else { None };
+        if captured != EMPTY {
+            let changes = [(captured, to, false), (pc, from, false), (pc, to, true)];
+            crate::nnue::record_move(self, &changes, km);
+            #[cfg(feature = "eval-sf18")]
+            if crate::sf18::is_enabled() {
+                crate::sf18::record_move(self, &changes);
+            }
+        } else {
+            let changes = [(pc, from, false), (pc, to, true)];
+            crate::nnue::record_move(self, &changes, km);
+            #[cfg(feature = "eval-sf18")]
+            if crate::sf18::is_enabled() {
+                crate::sf18::record_move(self, &changes);
+            }
         }
     }
 
@@ -1399,7 +1760,8 @@ impl Position {
         }
     }
 
-    pub fn unmake_move(&mut self, m: Move) {
+    #[cold]
+    fn unmake_move_special(&mut self, m: Move) {
         self.stm = self.stm.flip();
         let us = self.stm;
         let st = self.history.pop().expect("unmake without history");
@@ -1409,7 +1771,6 @@ impl Position {
         if us == Color::Black {
             self.fullmove -= 1;
         }
-
         if flag == FLAG_CASTLE {
             let (rf, rt) = self.castle_rooks_for(us, to);
             let king = piece_index(us, KING);
@@ -1437,6 +1798,73 @@ impl Position {
                 to
             };
             self.put_piece_nohash(st.captured, cap_sq);
+        }
+
+        self.castling = st.castling;
+        self.ep = st.ep;
+        self.halfmove = st.halfmove;
+        self.zobrist = st.zobrist;
+        self.pawn_key = st.pawn_key;
+        self.nonpawn_key = st.nonpawn_key;
+        self.minor_key = st.minor_key;
+        self.major_key = st.major_key;
+        #[cfg(feature = "eval-sf18")]
+        crate::sf18::pop(self);
+
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(
+                self.zobrist,
+                self.compute_zobrist(),
+                "unmake desync after {}",
+                m.to_uci()
+            );
+            self.verify_pieces(m.to_uci(), "unmake");
+        }
+    }
+
+    pub fn unmake_move(&mut self, m: Move) {
+        if m.flag() != FLAG_NORMAL {
+            self.unmake_move_special(m);
+            return;
+        }
+        self.stm = self.stm.flip();
+        let us = self.stm;
+        let st = self.history.pop().expect("unmake without history");
+        if us == Color::Black {
+            self.fullmove -= 1;
+        }
+
+        let us_idx = us.idx();
+        let opp_idx = us_idx ^ 1;
+        let from = m.from() as usize;
+        let to = m.to() as usize;
+        let from_b = bb(from as u8);
+        let to_b = bb(to as u8);
+        let fb = from_b | to_b;
+
+        // SAFETY: `from/to < 64`, `pc < 12`, and `st.captured < 12` when `!= EMPTY`.
+        unsafe {
+            let pc = *self.board.get_unchecked(to);
+            debug_assert!(pc < EMPTY);
+            let pc_i = pc as usize;
+            *self.bb.get_unchecked_mut(pc_i) ^= fb;
+            *self.occ.get_unchecked_mut(us_idx) ^= fb;
+            *self.board.get_unchecked_mut(from) = pc;
+            if piece_type(pc) == KING {
+                *self.king_sq.get_unchecked_mut(us_idx) = from as u8;
+            }
+            if st.captured == EMPTY {
+                *self.board.get_unchecked_mut(to) = EMPTY;
+                self.occ[2] ^= fb;
+            } else {
+                let cap = st.captured;
+                debug_assert!(cap < EMPTY);
+                *self.board.get_unchecked_mut(to) = cap;
+                *self.bb.get_unchecked_mut(cap as usize) |= to_b;
+                *self.occ.get_unchecked_mut(opp_idx) |= to_b;
+                self.occ[2] ^= from_b;
+            }
         }
 
         self.castling = st.castling;

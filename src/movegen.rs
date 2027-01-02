@@ -15,7 +15,7 @@ pub struct MoveList {
 }
 
 impl MoveList {
-    #[inline]
+    #[inline(always)]
     pub fn new() -> MoveList {
         MoveList {
             // SAFETY: An uninitialized `[MaybeUninit<Move>; 256]` is valid.
@@ -23,23 +23,23 @@ impl MoveList {
             len: 0,
         }
     }
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, m: Move) {
         self.moves[self.len].write(m);
         self.len += 1;
     }
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> Move {
         debug_assert!(i < self.len);
         // SAFETY: all indices `< self.len` were initialized via `push`.
         unsafe { self.moves[i].assume_init() }
     }
-    #[inline]
+    #[inline(always)]
     pub fn set(&mut self, i: usize, m: Move) {
         debug_assert!(i < 256);
         self.moves[i].write(m);
     }
-    #[inline]
+    #[inline(always)]
     pub fn swap(&mut self, a: usize, b: usize) {
         debug_assert!(a < self.len && b < self.len);
         self.moves.swap(a, b);
@@ -52,16 +52,100 @@ impl Default for MoveList {
     }
 }
 
-#[inline]
-fn push_promos(ml: &mut MoveList, from: u8, to: u8) {
-    ml.push(Move::with_promo(from, to, QUEEN));
-    ml.push(Move::with_promo(from, to, ROOK));
-    ml.push(Move::with_promo(from, to, BISHOP));
-    ml.push(Move::with_promo(from, to, KNIGHT));
+/// Register-cached writer that eliminates per-push `ml.len` reloads, stores,
+/// and bounds checks in monomorphized `CHECKED = false` generators.
+struct MoveWriter {
+    base: *mut Move,
+    ptr: *mut Move,
+}
+
+impl MoveWriter {
+    #[inline(always)]
+    fn new(ml: &mut MoveList) -> Self {
+        let base = ml.moves.as_mut_ptr() as *mut Move;
+        // SAFETY: callers always maintain `ml.len <= 256`.
+        let ptr = unsafe { base.add(ml.len) };
+        Self { base, ptr }
+    }
+
+    #[inline(always)]
+    fn push<const CHECKED: bool>(&mut self, ml: &mut MoveList, m: Move) {
+        if CHECKED {
+            ml.push(m);
+        } else {
+            // SAFETY: caller verified the remaining capacity of `ml` covers
+            // the generator's strict mathematical upper bound.
+            unsafe {
+                self.ptr.write(m);
+                self.ptr = self.ptr.add(1);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn push_promos<const CHECKED: bool>(&mut self, ml: &mut MoveList, from: u8, to: u8) {
+        if CHECKED {
+            ml.push(Move::with_promo(from, to, QUEEN));
+            ml.push(Move::with_promo(from, to, ROOK));
+            ml.push(Move::with_promo(from, to, BISHOP));
+            ml.push(Move::with_promo(from, to, KNIGHT));
+        } else {
+            let base = (from as u64) | ((to as u64) << 6) | ((FLAG_PROMO as u64) << 14);
+            let q = base | (((QUEEN - 1) as u64) << 12);
+            let r = base | (((ROOK - 1) as u64) << 12);
+            let b = base | (((BISHOP - 1) as u64) << 12);
+            let n = base | (((KNIGHT - 1) as u64) << 12);
+            #[cfg(target_endian = "little")]
+            let packed = q | (r << 16) | (b << 32) | (n << 48);
+            #[cfg(target_endian = "big")]
+            let packed = n | (b << 16) | (r << 32) | (q << 48);
+            // SAFETY: 4 consecutive `Move` (u16) slots = 8 bytes; caller verified capacity.
+            unsafe {
+                (self.ptr as *mut u64).write_unaligned(packed);
+                self.ptr = self.ptr.add(4);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn finish<const CHECKED: bool>(self, ml: &mut MoveList) {
+        if !CHECKED {
+            // SAFETY: `self.ptr >= self.base` and within the 256-entry array.
+            let len = unsafe { self.ptr.offset_from(self.base) as usize };
+            debug_assert!(len <= 256);
+            ml.len = len;
+        }
+    }
 }
 
 impl Position {
+    #[inline]
     pub fn generate_pseudo(&self, ml: &mut MoveList) {
+        let us = self.stm;
+        let pawns = self.bb[piece_index(us, PAWN) as usize];
+        let queens = self.bb[piece_index(us, QUEEN) as usize];
+        let rooks = self.bb[piece_index(us, ROOK) as usize];
+        // Upper bound: <= 8 pawns * 12 (if all promote) + <= 2Q*27 + 4R*14 + 1B*13 + 1K*8 + 2 = 229 <= 256
+        // (and with fewer pawns on 7th rank, <= 2Q*27 + 4R*14 + 9B*13 + 1K*8 + 2 = 237 <= 256).
+        if ml.len == 0
+            && self.occ[us.idx()].count_ones() <= 16
+            && pawns.count_ones() <= 8
+            && queens.count_ones() <= 2
+            && rooks.count_ones() <= 4
+        {
+            self.generate_pseudo_impl::<false>(ml);
+        } else {
+            self.generate_pseudo_cold(ml);
+        }
+    }
+
+    #[cold]
+    fn generate_pseudo_cold(&self, ml: &mut MoveList) {
+        self.generate_pseudo_impl::<true>(ml);
+    }
+
+    #[inline(always)]
+    fn generate_pseudo_impl<const CHECKED: bool>(&self, ml: &mut MoveList) {
         let us = self.stm;
         let them = us.flip();
         let occ_all = self.occ[2];
@@ -70,6 +154,7 @@ impl Position {
         let empty = !occ_all;
         let t = tables();
         let m = self.magics;
+        let mut w = MoveWriter::new(ml);
 
         // ---- pawns -----------------------------------------------------
         let pawns = self.bb[piece_index(us, PAWN) as usize];
@@ -82,37 +167,37 @@ impl Position {
             let mut b = single & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 8, to));
+                w.push::<CHECKED>(ml, Move::new(to - 8, to));
             }
             let mut b = single & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 8, to);
+                w.push_promos::<CHECKED>(ml, to - 8, to);
             }
             let mut b = dbl;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 16, to));
+                w.push::<CHECKED>(ml, Move::new(to - 16, to));
             }
             let mut b = cap_a & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 7, to));
+                w.push::<CHECKED>(ml, Move::new(to - 7, to));
             }
             let mut b = cap_h & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 9, to));
+                w.push::<CHECKED>(ml, Move::new(to - 9, to));
             }
             let mut b = cap_a & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 7, to);
+                w.push_promos::<CHECKED>(ml, to - 7, to);
             }
             let mut b = cap_h & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 9, to);
+                w.push_promos::<CHECKED>(ml, to - 9, to);
             }
         } else {
             let single = (pawns >> 8) & empty;
@@ -123,46 +208,47 @@ impl Position {
             let mut b = single & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 8, to));
+                w.push::<CHECKED>(ml, Move::new(to + 8, to));
             }
             let mut b = single & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 8, to);
+                w.push_promos::<CHECKED>(ml, to + 8, to);
             }
             let mut b = dbl;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 16, to));
+                w.push::<CHECKED>(ml, Move::new(to + 16, to));
             }
             let mut b = cap_h & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 7, to));
+                w.push::<CHECKED>(ml, Move::new(to + 7, to));
             }
             let mut b = cap_a & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 9, to));
+                w.push::<CHECKED>(ml, Move::new(to + 9, to));
             }
             let mut b = cap_h & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 7, to);
+                w.push_promos::<CHECKED>(ml, to + 7, to);
             }
             let mut b = cap_a & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 9, to);
+                w.push_promos::<CHECKED>(ml, to + 9, to);
             }
         }
 
         // ---- en passant -------------------------------------------------
         if let Some(eps) = self.ep {
-            let mut b = pawns & t.pawn[them.idx()][eps as usize];
+            debug_assert!(eps < 64);
+            let mut b = pawns & unsafe { *t.pawn[them.idx()].get_unchecked(eps as usize) };
             while b != 0 {
                 let from = pop_lsb(&mut b);
-                ml.push(Move::with_flag(from, eps, FLAG_EP));
+                w.push::<CHECKED>(ml, Move::with_flag(from, eps, FLAG_EP));
             }
         }
 
@@ -172,8 +258,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = t.knight[s as usize] & !occ_us;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
 
@@ -183,8 +269,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = m.bishop_attacks(s, occ_all) & !occ_us;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, ROOK) as usize];
@@ -192,8 +278,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = m.rook_attacks(s, occ_all) & !occ_us;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, QUEEN) as usize];
@@ -201,8 +287,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = m.queen_attacks(s, occ_all) & !occ_us;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
 
@@ -210,24 +296,52 @@ impl Position {
         let ksq = self.king_sq[us.idx()];
         let mut a = t.king[ksq as usize] & !occ_us;
         while a != 0 {
-            let t = pop_lsb(&mut a);
-            ml.push(Move::new(ksq, t));
+            let to = pop_lsb(&mut a);
+            w.push::<CHECKED>(ml, Move::new(ksq, to));
         }
 
         // ---- castling ---------------------------------------------------
         // Full legality (transit checks, path, Chess960 pinned rook) is
         // verified here because make/unmake alone cannot catch transit checks.
-        let (ks_to, qs_to) = if us == Color::White { (6, 2) } else { (62, 58) };
-        if self.can_castle(us, true) {
-            ml.push(Move::with_flag(ksq, ks_to, FLAG_CASTLE));
+        let side_castle = if us == Color::White {
+            CASTLE_WK | CASTLE_WQ
+        } else {
+            CASTLE_BK | CASTLE_BQ
+        };
+        if self.castling & side_castle != 0 {
+            let (ks_to, qs_to) = if us == Color::White { (6, 2) } else { (62, 58) };
+            if self.can_castle(us, true) {
+                w.push::<CHECKED>(ml, Move::with_flag(ksq, ks_to, FLAG_CASTLE));
+            }
+            if self.can_castle(us, false) {
+                w.push::<CHECKED>(ml, Move::with_flag(ksq, qs_to, FLAG_CASTLE));
+            }
         }
-        if self.can_castle(us, false) {
-            ml.push(Move::with_flag(ksq, qs_to, FLAG_CASTLE));
-        }
+        w.finish::<CHECKED>(ml);
     }
 
     /// Pseudo-legal captures, promotions, and en-passant moves (for quiescence search).
     pub fn generate_captures(&self, ml: &mut MoveList) {
+        let us = self.stm;
+        let pawns = self.bb[piece_index(us, PAWN) as usize];
+        // Upper bound: <= 8 pawns * 12 (promo pushes+captures) + <= 8 other pieces * 8 + 2 ep = 162 <= 192.
+        if ml.len <= 64
+            && self.occ[us.idx()].count_ones() <= 16
+            && pawns.count_ones() <= 8
+        {
+            self.generate_captures_impl::<false>(ml);
+        } else {
+            self.generate_captures_cold(ml);
+        }
+    }
+
+    #[cold]
+    fn generate_captures_cold(&self, ml: &mut MoveList) {
+        self.generate_captures_impl::<true>(ml);
+    }
+
+    #[inline(always)]
+    fn generate_captures_impl<const CHECKED: bool>(&self, ml: &mut MoveList) {
         let us = self.stm;
         let them = us.flip();
         let occ_all = self.occ[2];
@@ -235,6 +349,7 @@ impl Position {
         let empty = !occ_all;
         let t = tables();
         let m = self.magics;
+        let mut w = MoveWriter::new(ml);
 
         // ---- pawns: promotions, captures, en passant ------------------
         let pawns = self.bb[piece_index(us, PAWN) as usize];
@@ -242,65 +357,66 @@ impl Position {
             let mut b = ((pawns << 8) & empty) & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 8, to);
+                w.push_promos::<CHECKED>(ml, to - 8, to);
             }
             let cap_a = ((pawns & !FILE_A) << 7) & occ_them;
             let cap_h = ((pawns & !FILE_H) << 9) & occ_them;
             let mut b = cap_a & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 7, to));
+                w.push::<CHECKED>(ml, Move::new(to - 7, to));
             }
             let mut b = cap_h & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 9, to));
+                w.push::<CHECKED>(ml, Move::new(to - 9, to));
             }
             let mut b = cap_a & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 7, to);
+                w.push_promos::<CHECKED>(ml, to - 7, to);
             }
             let mut b = cap_h & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 9, to);
+                w.push_promos::<CHECKED>(ml, to - 9, to);
             }
         } else {
             let mut b = ((pawns >> 8) & empty) & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 8, to);
+                w.push_promos::<CHECKED>(ml, to + 8, to);
             }
             let cap_h = ((pawns & !FILE_H) >> 7) & occ_them;
             let cap_a = ((pawns & !FILE_A) >> 9) & occ_them;
             let mut b = cap_h & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 7, to));
+                w.push::<CHECKED>(ml, Move::new(to + 7, to));
             }
             let mut b = cap_a & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 9, to));
+                w.push::<CHECKED>(ml, Move::new(to + 9, to));
             }
             let mut b = cap_h & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 7, to);
+                w.push_promos::<CHECKED>(ml, to + 7, to);
             }
             let mut b = cap_a & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 9, to);
+                w.push_promos::<CHECKED>(ml, to + 9, to);
             }
         }
 
         if let Some(eps) = self.ep {
-            let mut b = pawns & t.pawn[them.idx()][eps as usize];
+            debug_assert!(eps < 64);
+            let mut b = pawns & unsafe { *t.pawn[them.idx()].get_unchecked(eps as usize) };
             while b != 0 {
                 let from = pop_lsb(&mut b);
-                ml.push(Move::with_flag(from, eps, FLAG_EP));
+                w.push::<CHECKED>(ml, Move::with_flag(from, eps, FLAG_EP));
             }
         }
 
@@ -310,8 +426,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = t.knight[s as usize] & occ_them;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, BISHOP) as usize];
@@ -322,8 +438,8 @@ impl Position {
             }
             let mut a = m.bishop_attacks(s, occ_all) & occ_them;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, ROOK) as usize];
@@ -334,8 +450,8 @@ impl Position {
             }
             let mut a = m.rook_attacks(s, occ_all) & occ_them;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, QUEEN) as usize];
@@ -350,26 +466,51 @@ impl Position {
             }
             a &= occ_them;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let ksq = self.king_sq[us.idx()];
-        let mut a = t.king[ksq as usize] & occ_them;
+        debug_assert!(ksq < 64);
+        let mut a = unsafe { *t.king.get_unchecked(ksq as usize) } & occ_them;
         while a != 0 {
-            let t = pop_lsb(&mut a);
-            ml.push(Move::new(ksq, t));
+            let to = pop_lsb(&mut a);
+            w.push::<CHECKED>(ml, Move::new(ksq, to));
         }
+        w.finish::<CHECKED>(ml);
     }
 
     /// Pseudo-legal quiet (non-capture, non-promotion, non-ep) moves, exact
     /// complement of `generate_captures` relative to `generate_pseudo`.
     pub fn generate_quiets(&self, ml: &mut MoveList) {
         let us = self.stm;
+        let queens = self.bb[piece_index(us, QUEEN) as usize];
+        let rooks = self.bb[piece_index(us, ROOK) as usize];
+        // Upper bound: <= 2Q*27 + 4R*14 + 9B*13 + 1K*8 + 2 = 237 <= 240.
+        if ml.len <= 16
+            && self.occ[us.idx()].count_ones() <= 16
+            && queens.count_ones() <= 2
+            && rooks.count_ones() <= 4
+        {
+            self.generate_quiets_impl::<false>(ml);
+        } else {
+            self.generate_quiets_cold(ml);
+        }
+    }
+
+    #[cold]
+    fn generate_quiets_cold(&self, ml: &mut MoveList) {
+        self.generate_quiets_impl::<true>(ml);
+    }
+
+    #[inline(always)]
+    fn generate_quiets_impl<const CHECKED: bool>(&self, ml: &mut MoveList) {
+        let us = self.stm;
         let occ_all = self.occ[2];
         let empty = !occ_all;
         let t = tables();
         let m = self.magics;
+        let mut w = MoveWriter::new(ml);
 
         // ---- pawns: non-promoting pushes ------------------------------
         let pawns = self.bb[piece_index(us, PAWN) as usize];
@@ -379,12 +520,12 @@ impl Position {
             let mut b = single & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 8, to));
+                w.push::<CHECKED>(ml, Move::new(to - 8, to));
             }
             let mut b = dbl;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 16, to));
+                w.push::<CHECKED>(ml, Move::new(to - 16, to));
             }
         } else {
             let single = (pawns >> 8) & empty;
@@ -392,12 +533,12 @@ impl Position {
             let mut b = single & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 8, to));
+                w.push::<CHECKED>(ml, Move::new(to + 8, to));
             }
             let mut b = dbl;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 16, to));
+                w.push::<CHECKED>(ml, Move::new(to + 16, to));
             }
         }
 
@@ -407,8 +548,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = t.knight[s as usize] & empty;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, BISHOP) as usize];
@@ -416,8 +557,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = m.bishop_attacks(s, occ_all) & empty;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, ROOK) as usize];
@@ -425,8 +566,8 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = m.rook_attacks(s, occ_all) & empty;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, QUEEN) as usize];
@@ -434,25 +575,34 @@ impl Position {
             let s = pop_lsb(&mut b);
             let mut a = m.queen_attacks(s, occ_all) & empty;
             while a != 0 {
-                let t = pop_lsb(&mut a);
-                ml.push(Move::new(s, t));
+                let to = pop_lsb(&mut a);
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let ksq = self.king_sq[us.idx()];
-        let mut a = t.king[ksq as usize] & empty;
+        debug_assert!(ksq < 64);
+        let mut a = unsafe { *t.king.get_unchecked(ksq as usize) } & empty;
         while a != 0 {
-            let t = pop_lsb(&mut a);
-            ml.push(Move::new(ksq, t));
+            let to = pop_lsb(&mut a);
+            w.push::<CHECKED>(ml, Move::new(ksq, to));
         }
 
         // ---- castling -------------------------------------------------
-        let (ks_to, qs_to) = if us == Color::White { (6, 2) } else { (62, 58) };
-        if self.can_castle(us, true) {
-            ml.push(Move::with_flag(ksq, ks_to, FLAG_CASTLE));
+        let side_castle = if us == Color::White {
+            CASTLE_WK | CASTLE_WQ
+        } else {
+            CASTLE_BK | CASTLE_BQ
+        };
+        if self.castling & side_castle != 0 {
+            let (ks_to, qs_to) = if us == Color::White { (6, 2) } else { (62, 58) };
+            if self.can_castle(us, true) {
+                w.push::<CHECKED>(ml, Move::with_flag(ksq, ks_to, FLAG_CASTLE));
+            }
+            if self.can_castle(us, false) {
+                w.push::<CHECKED>(ml, Move::with_flag(ksq, qs_to, FLAG_CASTLE));
+            }
         }
-        if self.can_castle(us, false) {
-            ml.push(Move::with_flag(ksq, qs_to, FLAG_CASTLE));
-        }
+        w.finish::<CHECKED>(ml);
     }
 
     /// Dedicated check-evasion move generator (assumes `self.in_check(self.stm)`).
@@ -461,129 +611,158 @@ impl Position {
     /// Non-king moves still need pin/EP validation via `is_legal_fast`.
     pub fn generate_evasions(&self, ml: &mut MoveList) {
         let us = self.stm;
+        let pawns = self.bb[piece_index(us, PAWN) as usize];
+        // Upper bound: <= 8 king + 8*12 pawns + 8*7 pieces = 160 <= 192.
+        if ml.len <= 64
+            && self.occ[us.idx()].count_ones() <= 16
+            && pawns.count_ones() <= 8
+        {
+            self.generate_evasions_impl::<false>(ml);
+        } else {
+            self.generate_evasions_cold(ml);
+        }
+    }
+
+    #[cold]
+    fn generate_evasions_cold(&self, ml: &mut MoveList) {
+        self.generate_evasions_impl::<true>(ml);
+    }
+
+    #[inline(always)]
+    fn generate_evasions_impl<const CHECKED: bool>(&self, ml: &mut MoveList) {
+        let us = self.stm;
         let them = us.flip();
         let occ_all = self.occ[2];
         let occ_us = self.occ[us.idx()];
         let ksq = self.king_sq[us.idx()];
+        debug_assert!(ksq < 64);
         let t = tables();
         let m = self.magics;
+        let mut w = MoveWriter::new(ml);
 
         // 1. King evasions: only destinations not attacked after king vacates `ksq`.
         let occ_no_king = occ_all ^ bb(ksq);
-        let mut ka = t.king[ksq as usize] & !occ_us;
+        let mut ka = unsafe { *t.king.get_unchecked(ksq as usize) } & !occ_us;
         while ka != 0 {
             let to = pop_lsb(&mut ka);
             if !self.is_attacked_occ(to, them, occ_no_king) {
-                ml.push(Move::new(ksq, to));
+                w.push::<CHECKED>(ml, Move::new(ksq, to));
             }
         }
 
         // 2. Checkers: in double check (or malformed non-check input) only king moves apply.
         let checkers = self.attackers_to_color(ksq, them, occ_all);
         if checkers == 0 || (checkers & (checkers - 1)) != 0 {
+            w.finish::<CHECKED>(ml);
             return;
         }
-        let ck = checkers.trailing_zeros() as u8;
-        let block_mask = t.between[ksq as usize][ck as usize];
-        let cap_mask = bb(ck);
+        let ck = checkers.trailing_zeros() as usize;
+        debug_assert!(ck < 64);
+        let block_mask = unsafe { *t.between.get_unchecked(ksq as usize).get_unchecked(ck) };
+        let cap_mask = bb(ck as u8);
         let target = block_mask | cap_mask;
         let empty = !occ_all;
 
         // 3. Pawns: pushes into `block_mask`, captures onto `cap_mask`, and EP.
         let pawns = self.bb[piece_index(us, PAWN) as usize];
         if us == Color::White {
-            let single = (pawns << 8) & empty;
-            let dbl = ((single & RANK_3) << 8) & empty & block_mask;
-            let single_blk = single & block_mask;
+            if block_mask != 0 {
+                let single = (pawns << 8) & empty;
+                let dbl = ((single & RANK_3) << 8) & empty & block_mask;
+                let single_blk = single & block_mask;
+
+                let mut b = single_blk & !RANK_8;
+                while b != 0 {
+                    let to = pop_lsb(&mut b);
+                    w.push::<CHECKED>(ml, Move::new(to - 8, to));
+                }
+                let mut b = single_blk & RANK_8;
+                while b != 0 {
+                    let to = pop_lsb(&mut b);
+                    w.push_promos::<CHECKED>(ml, to - 8, to);
+                }
+                let mut b = dbl;
+                while b != 0 {
+                    let to = pop_lsb(&mut b);
+                    w.push::<CHECKED>(ml, Move::new(to - 16, to));
+                }
+            }
             let cap_a = ((pawns & !FILE_A) << 7) & cap_mask;
             let cap_h = ((pawns & !FILE_H) << 9) & cap_mask;
-
-            let mut b = single_blk & !RANK_8;
-            while b != 0 {
-                let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 8, to));
-            }
-            let mut b = single_blk & RANK_8;
-            while b != 0 {
-                let to = pop_lsb(&mut b);
-                push_promos(ml, to - 8, to);
-            }
-            let mut b = dbl;
-            while b != 0 {
-                let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 16, to));
-            }
             let mut b = cap_a & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 7, to));
+                w.push::<CHECKED>(ml, Move::new(to - 7, to));
             }
             let mut b = cap_h & !RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to - 9, to));
+                w.push::<CHECKED>(ml, Move::new(to - 9, to));
             }
             let mut b = cap_a & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 7, to);
+                w.push_promos::<CHECKED>(ml, to - 7, to);
             }
             let mut b = cap_h & RANK_8;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to - 9, to);
+                w.push_promos::<CHECKED>(ml, to - 9, to);
             }
         } else {
-            let single = (pawns >> 8) & empty;
-            let dbl = ((single & RANK_6) >> 8) & empty & block_mask;
-            let single_blk = single & block_mask;
+            if block_mask != 0 {
+                let single = (pawns >> 8) & empty;
+                let dbl = ((single & RANK_6) >> 8) & empty & block_mask;
+                let single_blk = single & block_mask;
+
+                let mut b = single_blk & !RANK_1;
+                while b != 0 {
+                    let to = pop_lsb(&mut b);
+                    w.push::<CHECKED>(ml, Move::new(to + 8, to));
+                }
+                let mut b = single_blk & RANK_1;
+                while b != 0 {
+                    let to = pop_lsb(&mut b);
+                    w.push_promos::<CHECKED>(ml, to + 8, to);
+                }
+                let mut b = dbl;
+                while b != 0 {
+                    let to = pop_lsb(&mut b);
+                    w.push::<CHECKED>(ml, Move::new(to + 16, to));
+                }
+            }
             let cap_h = ((pawns & !FILE_H) >> 7) & cap_mask;
             let cap_a = ((pawns & !FILE_A) >> 9) & cap_mask;
-
-            let mut b = single_blk & !RANK_1;
-            while b != 0 {
-                let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 8, to));
-            }
-            let mut b = single_blk & RANK_1;
-            while b != 0 {
-                let to = pop_lsb(&mut b);
-                push_promos(ml, to + 8, to);
-            }
-            let mut b = dbl;
-            while b != 0 {
-                let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 16, to));
-            }
             let mut b = cap_h & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 7, to));
+                w.push::<CHECKED>(ml, Move::new(to + 7, to));
             }
             let mut b = cap_a & !RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                ml.push(Move::new(to + 9, to));
+                w.push::<CHECKED>(ml, Move::new(to + 9, to));
             }
             let mut b = cap_h & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 7, to);
+                w.push_promos::<CHECKED>(ml, to + 7, to);
             }
             let mut b = cap_a & RANK_1;
             while b != 0 {
                 let to = pop_lsb(&mut b);
-                push_promos(ml, to + 9, to);
+                w.push_promos::<CHECKED>(ml, to + 9, to);
             }
         }
 
         if let Some(eps) = self.ep {
             let cap_sq = if us == Color::White { eps - 8 } else { eps + 8 };
-            if cap_sq == ck || (block_mask & bb(eps)) != 0 {
-                let mut b = pawns & t.pawn[them.idx()][eps as usize];
+            if cap_sq == ck as u8 || (block_mask & bb(eps)) != 0 {
+                debug_assert!(eps < 64);
+                let mut b = pawns & unsafe { *t.pawn[them.idx()].get_unchecked(eps as usize) };
                 while b != 0 {
                     let from = pop_lsb(&mut b);
-                    ml.push(Move::with_flag(from, eps, FLAG_EP));
+                    w.push::<CHECKED>(ml, Move::with_flag(from, eps, FLAG_EP));
                 }
             }
         }
@@ -595,36 +774,50 @@ impl Position {
             let mut a = t.knight[s as usize] & target;
             while a != 0 {
                 let to = pop_lsb(&mut a);
-                ml.push(Move::new(s, to));
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, BISHOP) as usize];
         while b != 0 {
             let s = pop_lsb(&mut b);
+            if (t.bishop_rays[s as usize] & target) == 0 {
+                continue;
+            }
             let mut a = m.bishop_attacks(s, occ_all) & target;
             while a != 0 {
                 let to = pop_lsb(&mut a);
-                ml.push(Move::new(s, to));
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, ROOK) as usize];
         while b != 0 {
             let s = pop_lsb(&mut b);
+            if (t.rook_rays[s as usize] & target) == 0 {
+                continue;
+            }
             let mut a = m.rook_attacks(s, occ_all) & target;
             while a != 0 {
                 let to = pop_lsb(&mut a);
-                ml.push(Move::new(s, to));
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
         let mut b = self.bb[piece_index(us, QUEEN) as usize];
         while b != 0 {
             let s = pop_lsb(&mut b);
-            let mut a = m.queen_attacks(s, occ_all) & target;
+            let mut a = 0u64;
+            if (t.bishop_rays[s as usize] & target) != 0 {
+                a |= m.bishop_attacks(s, occ_all);
+            }
+            if (t.rook_rays[s as usize] & target) != 0 {
+                a |= m.rook_attacks(s, occ_all);
+            }
+            a &= target;
             while a != 0 {
                 let to = pop_lsb(&mut a);
-                ml.push(Move::new(s, to));
+                w.push::<CHECKED>(ml, Move::new(s, to));
             }
         }
+        w.finish::<CHECKED>(ml);
     }
 
     /// Fast pseudo-legality check for a TT move without generating the full move list.
@@ -645,9 +838,10 @@ impl Position {
         let occ_all = self.occ[2];
         let tabs = tables();
 
+        let flag = m.flag();
         // Check castling BEFORE rejecting friendly destination squares because
         // in Chess960 `to` can equal `king_from` or `rook_from`!
-        if m.is_castle() {
+        if flag == FLAG_CASTLE {
             if pt != KING {
                 return false;
             }
@@ -664,14 +858,14 @@ impl Position {
             return false;
         }
 
-        if m.is_ep() {
-            return pt == PAWN
-                && self.ep == Some(to)
-                && dst == EMPTY
-                && (tabs.pawn[them.idx()][to as usize] & bb(from)) != 0;
-        }
-
-        if m.is_promo() {
+        if flag != FLAG_NORMAL {
+            if flag == FLAG_EP {
+                return pt == PAWN
+                    && self.ep == Some(to)
+                    && dst == EMPTY
+                    && (tabs.pawn[them.idx()][to as usize] & bb(from)) != 0;
+            }
+            // FLAG_PROMO
             if pt != PAWN {
                 return false;
             }
